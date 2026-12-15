@@ -24,6 +24,7 @@ export default defineConfig({
     environmentOptions: {
       jsdom: {
         url: "http://127.0.0.1/",
+        userAgent: "SkillDock jsdom",
       },
     },
   },
