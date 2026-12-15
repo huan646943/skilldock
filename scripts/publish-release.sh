@@ -115,7 +115,8 @@ require_release_workflow_on_default_branch() {
   default_ref="$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null \
     || printf 'refs/remotes/origin/main')"
 
-  if ! git cat-file -e "$default_ref:.github/workflows/release.yml" 2>/dev/null; then
+  local workflow=".github/workflows/release.yml"
+  if [[ "$(git ls-tree --name-only "$default_ref" -- "$workflow")" != "$workflow" ]]; then
     die "release workflow is not available on the default branch; merge the release infrastructure before publishing"
   fi
 }
