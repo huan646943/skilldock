@@ -1,6 +1,6 @@
 [package]
 name = "skilldock"
-version = "1.0.22"
+version = "1.0.23"
 description = "SkillDock desktop app"
 authors = ["SkillDock"]
 license = "MIT"
