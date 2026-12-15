@@ -1,0 +1,40 @@
+svg[data-theme="dark"][id^="skill-mermaid-flowchart"] {
+  --flow-label-background: #192936;
+  --flow-label-border: #465b6d;
+  --flow-label-text: #d2dfe9;
+  --flow-line: #95a9b9;
+}
+
+/* Match Mermaid's per-diagram ID specificity during layout and in the exported SVG. */
+:is(#skill-mermaid, svg[id^="skill-mermaid-flowchart"]) .edgeLabels .labelBkg,
+:is(#skill-mermaid, svg[id^="skill-mermaid-flowchart"]) .edgeLabels .edgeLabel {
+  background: transparent !important;
+}
+
+:is(#skill-mermaid, svg[id^="skill-mermaid-flowchart"]) .edgeLabels .edgeLabel p {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 3px 11px !important;
+  border: 1px solid var(--flow-label-border, #dedede);
+  border-radius: 999px;
+  background: var(--flow-label-background, #fdfdfd) !important;
+  color: var(--flow-label-text, #454545) !important;
+  font-size: 13px !important;
+  font-weight: 400;
+  line-height: 19px;
+}
+
+:is(#skill-mermaid, svg[id^="skill-mermaid-flowchart"]) .edgePaths .flowchart-link.edge-thickness-normal {
+  stroke: var(--flow-line, #8398aa) !important;
+  stroke-width: 1px !important;
+  stroke-linejoin: round;
+}
+
+:is(#skill-mermaid, svg[id^="skill-mermaid-flowchart"]) marker[id*="-pointEnd"] path,
+:is(#skill-mermaid, svg[id^="skill-mermaid-flowchart"]) marker[id*="-pointStart"] path {
+  fill: none !important;
+  stroke: var(--flow-line, #8398aa) !important;
+  stroke-width: 1.15px !important;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}

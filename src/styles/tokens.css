@@ -8769,6 +8769,13 @@ code {
   color: #27364a;
 }
 
+.skill-file-dialog__diagram {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto 1em;
+}
+
 .skill-file-dialog__markdown pre code {
   padding: 0;
   background: transparent;

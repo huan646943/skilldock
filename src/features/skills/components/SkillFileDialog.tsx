@@ -6,6 +6,7 @@ import { useFailureReporter } from "@/app/failure-feedback";
 import { isGithubRateLimitError, normalizeErrorMessage } from "@/app/errors";
 import { waitForNextPaint } from "@/app/utils/wait-for-next-paint";
 import { HighlightedCode, SkillCodePreview } from "@/features/skills/components/SkillCodePreview";
+import { SkillMarkdownPre } from "./SkillMarkdownPre";
 import { SkillFileTreeIcon, TreeChevronIcon } from "@/features/skills/components/SkillFileTreeIcons";
 import {
   normalizeSkillChangeStatus,
@@ -616,6 +617,7 @@ export function SkillFileContentSurface({
                   <ReactMarkdown
                     remarkPlugins={[remarkGfm]}
                     components={{
+                      pre: SkillMarkdownPre,
                       a({ href = "", children, node: _node, ...anchorProps }) {
                         const targetPath = resolveSkillFileLinkPath(href, selectedPath, fileEntries);
 
