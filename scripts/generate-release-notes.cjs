@@ -70,9 +70,17 @@ const RELEASE_NOTE_COVERAGE_RULES = [
     pathPatterns: [
       /^src-tauri\/src\/git_(?:state|changes|divergence|metadata)\.rs$/,
       /^src-tauri\/src\/skill_watcher\.rs$/,
-      /^src\/features\/skills\/components\/(?:GitPreviewIcons|SkillDiffView|SkillFileDialog)\.tsx$/,
+      /^src\/features\/skills\/components\/(?:GitPreviewIcons|SkillDiffView)\.tsx$/,
     ],
     notePattern: /Git|差异|待提交|待推送|回退/i,
+  },
+  {
+    id: "file-preview",
+    label: "文件预览与差异",
+    pathPatterns: [
+      /^src\/features\/skills\/components\/(?:SkillFileDialog\.tsx|SkillMarkdownPre\.tsx|skill-flowchart\.css)$/,
+    ],
+    notePattern: /预览|Markdown|Mermaid|Git|差异|待提交|待推送|回退/i,
   },
   {
     id: "publishing",
