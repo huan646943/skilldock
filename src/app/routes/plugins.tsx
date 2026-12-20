@@ -18,8 +18,6 @@ import { waitForNextPaint } from "@/app/utils/wait-for-next-paint";
 import {
   deletePlugin,
   fetchInstalledPlugins,
-  fetchGitRepoBranches,
-  switchPluginBranch,
   fetchLocalPluginStates,
   fetchPluginComponentPreview,
   fetchPluginFileBrowser,
@@ -683,6 +681,9 @@ function buildAllTabPlugins(plugins: PluginSummary[]): PluginSummary[] {
       collabStatus,
       updateAvailable,
       localChangeCount,
+      installedAt: sortedGroup.reduce((latest, item) =>
+        parseSkillTimestamp(item.installedAt) > parseSkillTimestamp(latest) ? item.installedAt : latest,
+        primaryPlugin.installedAt),
       localUpdatedAt: latestLocalUpdatedAt,
       statusText,
     };
@@ -1671,8 +1672,6 @@ export function PluginsRoute(props: PluginsRouteProps = {}) {
   const { t } = useTranslate();
   const { appSettings, defaultOpenToolId, language, toolConfigs } = useSkillWorkspace();
   const { notify } = useNotifications();
-  const [branchMenu, setBranchMenu] = useState<{ root: string; names: string[] } | null>(null);
-  const [branchBusy, setBranchBusy] = useState(false);
   const [plugins, setPlugins] = useState<PluginSummary[]>(() => getRuntimeCachedPlugins() ?? []);
   const [isLoading, setIsLoading] = useState(() => getRuntimeCachedPlugins() === null);
   const [isRefreshing, setIsRefreshing] = useState(() => getPluginScanSessionSnapshot().isScanning);
@@ -2361,7 +2360,7 @@ export function PluginsRoute(props: PluginsRouteProps = {}) {
     statusSortedScopedPlugins,
     (plugin) => getPluginListOrderKey(plugin, activeHost, duplicatePluginIds),
     `${activeHost}:${pluginOrderRevision}`,
-  );
+  ).sort((left, right) => parseSkillTimestamp(right.installedAt) - parseSkillTimestamp(left.installedAt));
   const filterCounts: Record<PluginFilter, number> = {
     all: scopedPlugins.length,
     enabled: scopedPlugins.filter((plugin) => plugin.enabledState === "enabled").length,
@@ -3280,36 +3279,6 @@ export function PluginsRoute(props: PluginsRouteProps = {}) {
               </dd>
             </div>
           </dl>
-          {plugin.installSource === "skilldock" && plugin.repoRootPath?.replace(/\\/g, "/").includes("/.skilldock/plugins/") && plugin.sourceUrl && (
-            <div className="repo-form__field">
-              <button type="button" disabled={branchBusy} onClick={async () => {
-                setBranchBusy(true);
-                try {
-                  const branches = await fetchGitRepoBranches({ repoUrl: plugin.sourceUrl });
-                  setBranchMenu({ root: plugin.repoRootPath, names: branches.map((item) => item.name) });
-                } catch (error) { notify({ message: String(error), tone: "error" }); }
-                finally { setBranchBusy(false); }
-              }}>{t("plugins.switchBranch")} · {plugin.currentBranch || plugin.sourceRef}</button>
-              {branchMenu?.root === plugin.repoRootPath && (
-                <select aria-label={t("plugins.switchBranch")} value="" disabled={branchBusy} onChange={async (event) => {
-                  const branch = event.target.value;
-                  setBranchBusy(true);
-                  try {
-                    await switchPluginBranch(plugin.repoRootPath, branch);
-                    setBranchMenu(null);
-                  } catch (error) { notify({ message: String(error), tone: "error" }); }
-                  finally {
-                    try { commitPlugins(await fetchLocalPluginStates()); }
-                    catch (error) { notify({ message: String(error), tone: "error" }); }
-                    setBranchBusy(false);
-                  }
-                }}>
-                  <option value="" disabled>{t("plugins.switchBranch")}</option>
-                  {branchMenu.names.map((name) => <option key={name} value={name}>{name}</option>)}
-                </select>
-              )}
-            </div>
-          )}
           {shouldShowPluginMetadataGrid ? (
             <dl className="tool-list-row__detail-grid plugins-page__metadata-grid">
               {!isAllTabAggregate ? (
