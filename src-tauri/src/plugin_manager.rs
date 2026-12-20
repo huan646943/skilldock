@@ -1062,53 +1062,6 @@ fn set_plugin_enabled_blocking(
 }
 
 #[tauri::command]
-pub async fn switch_plugin_branch(root_path: String, branch: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        switch_plugin_branch_blocking(Path::new(&root_path), &branch)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-fn switch_plugin_branch_blocking(root_path: &Path, branch: &str) -> Result<(), String> {
-    let root = canonicalize_existing_dir(root_path)?;
-    if managed_plugin_package_root_for_path(&root).as_ref() != Some(&root)
-        || !root.join(".git").exists()
-    {
-        return Err("只能切换 SkillDock 托管插件仓库的分支".into());
-    }
-    run_git_at(&root, &["check-ref-format", "--branch", branch])?;
-    ensure_plugin_repo_clean_for_install(&root)?;
-    let head = run_git_at(&root, &["rev-parse", "HEAD"])?;
-    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
-    run_git_at(&root, &["fetch", "--no-tags", "origin", &refspec])?;
-    let revision = run_git_at(
-        &root,
-        &["rev-parse", &format!("refs/remotes/origin/{branch}")],
-    )?;
-    update_clean_plugin_repo_to_fetched_ref(
-        &root,
-        head.trim(),
-        revision.trim(),
-        &FetchedPluginCheckoutTarget::Branch(branch.to_string()),
-    )?;
-    let mut sources = collect_skilldock_runtime_sources(&root);
-    if !sources.contains(&root) {
-        sources.push(root.clone());
-    }
-    for source in sources {
-        if let Some(mut metadata) =
-            read_skilldock_plugin_source_metadata_with_package_fallback(&source)
-        {
-            metadata.source_ref = branch.to_string();
-            metadata.source_revision = revision.trim().to_string();
-            write_skilldock_plugin_source_metadata_value(&source, &metadata)?;
-        }
-    }
-    reconcile_skilldock_runtime_copies_for_package(&root)
-}
-
-#[tauri::command]
 pub async fn update_plugin(host_tool: String, root_path: String) -> Result<PluginSummary, String> {
     tauri::async_runtime::spawn_blocking(move || update_plugin_blocking(&host_tool, &root_path))
         .await
@@ -14923,49 +14876,6 @@ exit 0
         assert_eq!(result.install_strategy, "claude-plugin-dir");
 
         let _ = fs::remove_dir_all(temp_dir);
-    }
-
-    #[test]
-    fn installed_plugin_branch_switch_preserves_local_edits_and_tracks_remote() {
-        let temp = temp_test_dir("installed-branch");
-        let seed = temp.join("origin");
-        fs::create_dir_all(&seed).unwrap();
-        fs::write(seed.join("README.md"), "main").unwrap();
-        commit_test_repo(&seed, None);
-        run_git_test(&seed, &["checkout", "-b", "feature/alternate"]);
-        fs::write(seed.join("README.md"), "alternate").unwrap();
-        run_git_test(&seed, &["commit", "-am", "alternate"]);
-        let managed = temp.join(".skilldock/plugins/sample");
-        fs::create_dir_all(managed.parent().unwrap()).unwrap();
-        run_git_test(
-            &temp,
-            &[
-                "clone",
-                "--branch",
-                "main",
-                seed.to_str().unwrap(),
-                managed.to_str().unwrap(),
-            ],
-        );
-        crate::workspace::with_test_home(&temp, || {
-            fs::write(managed.join("README.md"), "local edit").unwrap();
-            assert!(super::switch_plugin_branch_blocking(&managed, "feature/alternate").is_err());
-            assert_eq!(
-                fs::read_to_string(managed.join("README.md")).unwrap(),
-                "local edit"
-            );
-            run_git_test(&managed, &["restore", "README.md"]);
-            super::switch_plugin_branch_blocking(&managed, "feature/alternate").unwrap();
-            assert_eq!(
-                run_git_test_output(&managed, &["rev-parse", "--abbrev-ref", "@{u}"]),
-                "origin/feature/alternate"
-            );
-            assert_eq!(
-                fs::read_to_string(managed.join("README.md")).unwrap(),
-                "alternate"
-            );
-        });
-        fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]
