@@ -11,7 +11,7 @@ const GITHUB_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_tok
 const GITHUB_API_VERSION: &str = "2022-11-28";
 const OAUTH_CLIENT_ID_ENV: &str = "SKILLDOCK_GITHUB_CLIENT_ID";
 // OAuth Client IDs are public identifiers; GitHub Device Flow does not use a client secret.
-const DEFAULT_OAUTH_CLIENT_ID: &str = "Ov23livYZ8NWkByWZMLz";
+const DEFAULT_OAUTH_CLIENT_ID: &str = "Ov23liZi7nezYNkKHXdK";
 const GITHUB_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const GITHUB_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const GITHUB_READ_ATTEMPTS: usize = 3;

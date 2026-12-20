@@ -325,10 +325,11 @@ pub fn remove_lockfile_install(
     let plugins_root = lockfile_plugins_root(&home_dir, host_tool);
     let link_path = node_modules_package_path(&plugins_root, &package_name);
     let managed_root = managed_package_root_from_link(&home_dir, &link_path);
+    let source = resolved_link_target(&link_path);
     remove_pi_package_entries(
         &agent_settings_path(&home_dir, host_tool),
         &package_name,
-        managed_root.as_deref(),
+        source.as_deref().or(managed_root.as_deref()),
     )?;
     if fs::symlink_metadata(&link_path).is_ok() {
         remove_path(&link_path)?;
@@ -886,17 +887,14 @@ fn package_name_from_root(
     {
         return Ok(info.package_name);
     }
-    let canonical = fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
-    scan_lockfile_plugins(host_tool)
+    let plugins_root = lockfile_plugins_root(home_dir, host_tool);
+    let mut names = read_dependency_names(&plugins_root.join("package.json"));
+    names.extend(read_lock_entries(&lockfile_path(home_dir, host_tool)).into_keys());
+    names
         .into_iter()
-        .find(|plugin| {
-            plugin.root_path == root_path.to_string_lossy()
-                || plugin.root_path == canonical.to_string_lossy()
-        })
-        .map(|plugin| plugin.name)
-        .or_else(|| {
-            let _ = home_dir;
-            None
+        .find(|name| {
+            let link = node_modules_package_path(&plugins_root, name);
+            resolved_link_target(&link).is_some_and(|target| paths_match(&target, root_path))
         })
         .ok_or_else(|| format!("无法识别 {host_tool} 插件包名: {}", root_path.display()))
 }
@@ -921,7 +919,7 @@ fn official_manifest_description(root: &Path) -> Option<String> {
     official_manifest_string(root, "description")
 }
 
-fn official_manifest_name(root: &Path) -> Option<String> {
+pub(crate) fn official_manifest_name(root: &Path) -> Option<String> {
     official_manifest_string(root, "name")
 }
 
@@ -1005,6 +1003,11 @@ fn lockfile_plugin_summary(args: LockfileSummaryArgs) -> PluginSummary {
         enabled_state,
         components,
     });
+    if !args.root.is_dir() {
+        summary.install_state = "broken".into();
+        summary.status = "scan-error".into();
+        summary.status_text = "插件安装目录不存在".into();
+    }
     if !summary.source_url.trim().is_empty() {
         if !source.source_type.trim().is_empty() {
             summary.source_type = source.source_type;
@@ -1435,7 +1438,8 @@ fn slugify(value: &str) -> String {
 }
 
 fn paths_match(left: &Path, right: &Path) -> bool {
-    fs::canonicalize(left).ok().as_ref() == fs::canonicalize(right).ok().as_ref() || left == right
+    left == right
+        || matches!((fs::canonicalize(left), fs::canonicalize(right)), (Ok(a), Ok(b)) if a == b)
 }
 
 #[cfg(test)]

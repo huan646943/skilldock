@@ -652,6 +652,17 @@ test("aggregates cross-host plugins by canonical plugin name instead of display 
   expect(row?.querySelector('[data-tooltip="Claude Code 已安装（已启用）"]')).toBeInTheDocument();
 });
 
+test("groups a scoped OpenCode root plugin with the same repository's unscoped plugin", async () => {
+  const shared = { ...pluginFixtures[0], installSource: "skilldock" as const,
+    sourceUrl: "https://github.com/example/ponytail", pluginRelativePath: "", packageId: "ponytail" };
+  vi.spyOn(skillClient, "fetchStartupInstalledPlugins").mockResolvedValueOnce([
+    { ...shared, hostTool: "codex", manifestName: "ponytail" },
+    { ...shared, hostTool: "opencode", manifestName: "@example/ponytail" },
+  ]);
+  renderWithI18n(<PluginsRoute />);
+  expect(await screen.findByRole("tab", { name: "全部 1" })).toBeInTheDocument();
+});
+
 test("aggregates cross-host plugins when source URL includes a git web branch and plugin path", async () => {
   const plugins: PluginSummary[] = [
     {

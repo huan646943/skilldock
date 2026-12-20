@@ -180,6 +180,7 @@ pub fn run() {
             plugin_manager::revert_plugin_change,
             plugin_manager::get_plugin_update_preview,
             plugin_manager::set_plugin_enabled,
+            plugin_manager::switch_plugin_branch,
             plugin_manager::update_plugin,
             plugin_manager::delete_plugin,
             plugin_manager::open_plugin_in_editor,
