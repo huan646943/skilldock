@@ -1062,6 +1062,53 @@ fn set_plugin_enabled_blocking(
 }
 
 #[tauri::command]
+pub async fn switch_plugin_branch(root_path: String, branch: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        switch_plugin_branch_blocking(Path::new(&root_path), &branch)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn switch_plugin_branch_blocking(root_path: &Path, branch: &str) -> Result<(), String> {
+    let root = canonicalize_existing_dir(root_path)?;
+    if managed_plugin_package_root_for_path(&root).as_ref() != Some(&root)
+        || !root.join(".git").exists()
+    {
+        return Err("只能切换 SkillDock 托管插件仓库的分支".into());
+    }
+    run_git_at(&root, &["check-ref-format", "--branch", branch])?;
+    ensure_plugin_repo_clean_for_install(&root)?;
+    let head = run_git_at(&root, &["rev-parse", "HEAD"])?;
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    run_git_at(&root, &["fetch", "--no-tags", "origin", &refspec])?;
+    let revision = run_git_at(
+        &root,
+        &["rev-parse", &format!("refs/remotes/origin/{branch}")],
+    )?;
+    update_clean_plugin_repo_to_fetched_ref(
+        &root,
+        head.trim(),
+        revision.trim(),
+        &FetchedPluginCheckoutTarget::Branch(branch.to_string()),
+    )?;
+    let mut sources = collect_skilldock_runtime_sources(&root);
+    if !sources.contains(&root) {
+        sources.push(root.clone());
+    }
+    for source in sources {
+        if let Some(mut metadata) =
+            read_skilldock_plugin_source_metadata_with_package_fallback(&source)
+        {
+            metadata.source_ref = branch.to_string();
+            metadata.source_revision = revision.trim().to_string();
+            write_skilldock_plugin_source_metadata_value(&source, &metadata)?;
+        }
+    }
+    reconcile_skilldock_runtime_copies_for_package(&root)
+}
+
+#[tauri::command]
 pub async fn update_plugin(host_tool: String, root_path: String) -> Result<PluginSummary, String> {
     tauri::async_runtime::spawn_blocking(move || update_plugin_blocking(&host_tool, &root_path))
         .await
@@ -3178,7 +3225,59 @@ fn delete_codex_plugin(root_path: &str) -> Result<(), String> {
     let home_dir = workspace::home_dir_option().ok_or_else(|| "无法定位用户主目录".to_string())?;
     let config_path = home_dir.join(".codex/config.toml");
     let requested_root = PathBuf::from(root_path);
-    let target_root = canonicalize_existing_dir(Path::new(root_path))?;
+    let target_root = canonicalize_existing_dir(&requested_root).or_else(|error| {
+        // A cached card can still refer to the old target of a broken marketplace link.
+        let config = fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|text| parse_codex_config(&text).ok());
+        let Some(config) = config else {
+            return Err(error);
+        };
+        let mut candidates = BTreeSet::new();
+        for key in config.plugins.keys() {
+            let Some((name, market)) = split_enabled_plugin_key(key) else {
+                continue;
+            };
+            let Some(entry) = config.marketplaces.get(market) else {
+                continue;
+            };
+            let market_root = Path::new(&entry.source);
+            let Ok(manifest) =
+                read_marketplace_manifest(&market_root.join(CODEX_MARKETPLACE_MANIFEST))
+            else {
+                continue;
+            };
+            for plugin in manifest
+                .plugins
+                .iter()
+                .filter(|p| plugin_name_matches(name, &p.name))
+            {
+                let link = market_root.join(&plugin.source.path);
+                if fs::read_link(&link)
+                    .ok()
+                    .and_then(|target| {
+                        link.parent()
+                            .map(|dir| normalize_lexical_path(&dir.join(target)))
+                    })
+                    .as_ref()
+                    == Some(&requested_root)
+                {
+                    if let Some(cache) = find_codex_cached_plugin_root(
+                        &home_dir.join(".codex/plugins/cache"),
+                        market,
+                        name,
+                    ) {
+                        candidates.insert(cache);
+                    }
+                }
+            }
+        }
+        if candidates.len() == 1 {
+            Ok(candidates.pop_first().unwrap())
+        } else {
+            Err(error)
+        }
+    })?;
     ensure_plugin_manifest_for_host("codex", &target_root)?;
     let managed_package_root = managed_plugin_package_root_for_requested_path(&requested_root)
         .or_else(|| managed_plugin_package_root_for_path(&target_root))
@@ -9609,7 +9708,7 @@ fn build_opencode_plugin_summary(
 ) -> Option<PluginSummary> {
     let manifest_path = first_opencode_plugin_entry(plugin_root)?;
     let manifest = opencode_plugin_manifest(plugin_root);
-    let source_metadata = read_skilldock_plugin_source_metadata(plugin_root);
+    let source_metadata = read_skilldock_plugin_source_metadata_with_package_fallback(plugin_root);
     let source_url = source_metadata
         .as_ref()
         .and_then(|metadata| non_empty_trimmed_string(&metadata.source_url))
@@ -9645,7 +9744,12 @@ fn build_opencode_plugin_summary(
             &opencode_user_plugins_root(home_dir),
         )],
     };
-    build_installed_plugin_summary_with_manifest(descriptor, scan_mode, manifest)
+    let mut summary =
+        build_installed_plugin_summary_with_manifest(descriptor, scan_mode, manifest)?;
+    if let Some(name) = crate::plugin_hosts::official_manifest_name(plugin_root) {
+        summary.manifest_name = name;
+    }
+    Some(summary)
 }
 
 fn build_installed_plugin_summary_with_manifest(
@@ -10659,6 +10763,25 @@ fn probe_plugin_root(root: &Path, hint_host_tool: Option<String>) -> PluginProbe
     })
 }
 
+fn plugin_source_spec(
+    source: &str,
+    git_ref: Option<&str>,
+) -> Result<crate::library::MarketSourceSpec, String> {
+    let mut spec = parse_market_source_url(source)?;
+    let mut selected = git_ref.and_then(non_empty_trimmed_string);
+    if selected.is_none() && spec.tree_segments.len() > 1 {
+        let (_, branches) = crate::commands::remote_git_branch_refs(&spec.clone_url)?;
+        selected = crate::commands::branch_from_tree_segments(&spec.tree_segments, &branches);
+    }
+    if let Some(branch) = selected {
+        if let Some(path) = tree_relative_path_for_branch(&spec.tree_segments, Some(&branch)) {
+            spec.relative_path = path;
+        }
+        spec.branch = Some(branch);
+    }
+    Ok(spec)
+}
+
 fn probe_plugin_source_blocking(
     source: &str,
     git_ref: Option<&str>,
@@ -10676,16 +10799,7 @@ fn probe_plugin_source_blocking(
         return probe_plugin_local_source(source_path, hint_host_tool);
     }
 
-    let mut source_spec = parse_market_source_url(trimmed_source)?;
-    let explicit_ref = git_ref.and_then(non_empty_trimmed_string);
-    if explicit_ref.is_some() {
-        source_spec.branch = explicit_ref;
-        if let Some(resolved_path) =
-            tree_relative_path_for_branch(&source_spec.tree_segments, source_spec.branch.as_deref())
-        {
-            source_spec.relative_path = resolved_path;
-        }
-    }
+    let mut source_spec = plugin_source_spec(trimmed_source, git_ref)?;
     let explicit_sparse_path = sparse_path.and_then(normalized_optional_path);
     if explicit_sparse_path.is_some() {
         source_spec.relative_path = explicit_sparse_path.map(PathBuf::from);
@@ -10738,6 +10852,7 @@ fn probe_plugin_source_blocking(
                 annotate_plugin_probe_source(
                     probe_plugin_root(&root, hint_host_tool.clone()),
                     &resolved_source_url,
+                    spec.branch.as_deref().unwrap_or_default(),
                     repo_root,
                 )
             })
@@ -10762,16 +10877,7 @@ fn probe_plugin_source_candidates_blocking(
         return probe_plugin_local_source_candidates(source_path, hint_host_tool);
     }
 
-    let mut source_spec = parse_market_source_url(trimmed_source)?;
-    let explicit_ref = git_ref.and_then(non_empty_trimmed_string);
-    if explicit_ref.is_some() {
-        source_spec.branch = explicit_ref;
-        if let Some(resolved_path) =
-            tree_relative_path_for_branch(&source_spec.tree_segments, source_spec.branch.as_deref())
-        {
-            source_spec.relative_path = resolved_path;
-        }
-    }
+    let mut source_spec = plugin_source_spec(trimmed_source, git_ref)?;
     let explicit_sparse_path = sparse_path.and_then(normalized_optional_path);
     if explicit_sparse_path.is_some() {
         source_spec.relative_path = explicit_sparse_path.map(PathBuf::from);
@@ -10823,7 +10929,12 @@ fn probe_plugin_source_candidates_blocking(
                 probe_plugin_candidates(&root, hint_host_tool.clone())
                     .into_iter()
                     .map(|probe| {
-                        annotate_plugin_probe_source(probe, &resolved_source_url, repo_root)
+                        annotate_plugin_probe_source(
+                            probe,
+                            &resolved_source_url,
+                            spec.branch.as_deref().unwrap_or_default(),
+                            repo_root,
+                        )
                     })
                     .collect()
             })
@@ -10919,20 +11030,14 @@ trait AnnotateCachedPluginProbeSource {
 
 impl AnnotateCachedPluginProbeSource for PluginProbeResult {
     fn annotate_cached(self, source_url: &str, source_ref: &str, repo_root: &Path) -> Self {
-        let mut probe = annotate_plugin_probe_source(self, source_url, repo_root);
-        probe.source_ref = source_ref.to_string();
-        probe
+        annotate_plugin_probe_source(self, source_url, source_ref, repo_root)
     }
 }
 
 impl AnnotateCachedPluginProbeSource for Vec<PluginProbeResult> {
     fn annotate_cached(self, source_url: &str, source_ref: &str, repo_root: &Path) -> Self {
         self.into_iter()
-            .map(|probe| {
-                let mut probe = annotate_plugin_probe_source(probe, source_url, repo_root);
-                probe.source_ref = source_ref.to_string();
-                probe
-            })
+            .map(|probe| annotate_plugin_probe_source(probe, source_url, source_ref, repo_root))
             .collect()
     }
 }
@@ -10952,8 +11057,10 @@ where
 fn annotate_plugin_probe_source(
     mut probe: PluginProbeResult,
     source_url: &str,
+    source_ref: &str,
     repo_root: &Path,
 ) -> PluginProbeResult {
+    probe.source_ref = source_ref.to_string();
     probe.source_url = source_url.trim().to_string();
     probe.repo_root = path_to_string(repo_root);
     probe.git_root = path_to_string(repo_root);
@@ -11047,10 +11154,7 @@ fn plugin_remote_clone_parts(
     source_ref: &str,
     plugin_relative_path: &str,
 ) -> Result<(String, Option<String>, Vec<String>), String> {
-    let mut source_spec = parse_market_source_url(source_url)?;
-    if let Some(explicit_ref) = non_empty_trimmed_string(source_ref) {
-        source_spec.branch = Some(explicit_ref);
-    }
+    let source_spec = plugin_source_spec(source_url, Some(source_ref))?;
     let sparse_paths = if plugin_relative_path.trim().is_empty() {
         source_spec
             .relative_path
@@ -14819,6 +14923,62 @@ exit 0
         assert_eq!(result.install_strategy, "claude-plugin-dir");
 
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn installed_plugin_branch_switch_preserves_local_edits_and_tracks_remote() {
+        let temp = temp_test_dir("installed-branch");
+        let seed = temp.join("origin");
+        fs::create_dir_all(&seed).unwrap();
+        fs::write(seed.join("README.md"), "main").unwrap();
+        commit_test_repo(&seed, None);
+        run_git_test(&seed, &["checkout", "-b", "feature/alternate"]);
+        fs::write(seed.join("README.md"), "alternate").unwrap();
+        run_git_test(&seed, &["commit", "-am", "alternate"]);
+        let managed = temp.join(".skilldock/plugins/sample");
+        fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        run_git_test(
+            &temp,
+            &[
+                "clone",
+                "--branch",
+                "main",
+                seed.to_str().unwrap(),
+                managed.to_str().unwrap(),
+            ],
+        );
+        crate::workspace::with_test_home(&temp, || {
+            fs::write(managed.join("README.md"), "local edit").unwrap();
+            assert!(super::switch_plugin_branch_blocking(&managed, "feature/alternate").is_err());
+            assert_eq!(
+                fs::read_to_string(managed.join("README.md")).unwrap(),
+                "local edit"
+            );
+            run_git_test(&managed, &["restore", "README.md"]);
+            super::switch_plugin_branch_blocking(&managed, "feature/alternate").unwrap();
+            assert_eq!(
+                run_git_test_output(&managed, &["rev-parse", "--abbrev-ref", "@{u}"]),
+                "origin/feature/alternate"
+            );
+            assert_eq!(
+                fs::read_to_string(managed.join("README.md")).unwrap(),
+                "alternate"
+            );
+        });
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn plugin_install_preserves_slash_branch_without_inventing_a_sparse_path() {
+        let (url, branch, paths) = super::plugin_remote_clone_parts(
+            "https://git.example.com/team/plugins/-/tree/feature/workflow",
+            "feature/workflow",
+            "",
+        )
+        .unwrap();
+        assert_eq!(url, "https://git.example.com/team/plugins.git");
+        assert_eq!(branch.as_deref(), Some("feature/workflow"));
+        assert!(paths.is_empty());
     }
 
     #[test]
@@ -19269,6 +19429,44 @@ source = "__SOURCE__"
         assert!(settings_content.contains(r#""code-review@claude-plugins-official": true"#));
 
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deletes_stale_workflow_cards_with_broken_host_links() {
+        let temp = temp_test_dir("stale-workflow-cards");
+        let missing = temp.join("missing-source/agentic-workflow");
+        let market = temp.join("market");
+        let cache = temp.join(".codex/plugins/cache/aw-local/agentic-workflow/0.1.0");
+        let omp = temp.join(".omp/plugins");
+        fs::create_dir_all(cache.join(".codex-plugin")).unwrap();
+        fs::write(
+            cache.join(".codex-plugin/plugin.json"),
+            r#"{"name":"agentic-workflow","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(market.join(".agents/plugins")).unwrap();
+        fs::create_dir_all(market.join("plugins")).unwrap();
+        fs::write(market.join(".agents/plugins/marketplace.json"), r#"{"plugins":[{"name":"agentic-workflow","source":{"path":"./plugins/agentic-workflow"}}]}"#).unwrap();
+        std::os::unix::fs::symlink(&missing, market.join("plugins/agentic-workflow")).unwrap();
+        fs::write(temp.join(".codex/config.toml"), format!("[plugins.\"agentic-workflow@aw-local\"]\nenabled=true\n[marketplaces.aw-local]\nsource='{}'\n", market.display())).unwrap();
+        fs::create_dir_all(omp.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(&missing, omp.join("node_modules/agentic-workflow")).unwrap();
+        fs::write(
+            omp.join("omp-plugins.lock.json"),
+            r#"{"plugins":{"agentic-workflow":{"version":"0.1.0","enabled":true}}}"#,
+        )
+        .unwrap();
+        crate::workspace::with_test_home(&temp, || {
+            for host in ["codex", "omp"] {
+                delete_plugin(host.into(), missing.to_string_lossy().into_owned()).unwrap();
+            }
+            assert!(super::scan_codex_installed_plugins(super::PluginScanMode::Local).is_empty());
+            assert!(crate::plugin_hosts::scan_lockfile_plugins("omp").is_empty());
+        });
+        assert!(!cache.exists());
+        assert!(fs::symlink_metadata(omp.join("node_modules/agentic-workflow")).is_err());
+        fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

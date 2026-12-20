@@ -1638,6 +1638,10 @@ export async function installSkillFromRepo(
   );
 }
 
+export async function switchPluginBranch(rootPath: string, branch: string) {
+  await invoke<void>("switch_plugin_branch", { rootPath, branch });
+}
+
 export async function fetchGitRepoBranches(
   input: ListGitRepoBranchesInput,
 ): Promise<GitBranchOption[]> {

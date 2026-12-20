@@ -469,7 +469,7 @@ function matchingTreeRelativePath(treeSegments: string[], gitRef: string | undef
   return relativeSegments.length > 0 ? relativeSegments.join("/") : undefined;
 }
 
-function parsePluginSourceInput(sourceInput: string, selectedGitRef: string | undefined) {
+function parsePluginSourceInput(sourceInput: string, selectedGitRef: string | undefined, branches: GitBranchOption[]) {
   const trimmedSource = sourceInput.trim();
   const gitRef = selectedGitRef?.trim() || undefined;
   try {
@@ -487,9 +487,12 @@ function parsePluginSourceInput(sourceInput: string, selectedGitRef: string | un
 
     const repoSegments = segments.slice(0, repoEndIndex);
     const treeSegments = segments.slice(treeIndex + 1);
-    const inferredGitRef = gitRef ?? treeSegments[0];
-    const sparsePath = matchingTreeRelativePath(treeSegments, inferredGitRef)
-      ?? (gitRef ? undefined : treeSegments.slice(1).join("/") || undefined);
+    const linkedBranch = branches.map((item) => item.name)
+      .filter((name) => treeSegments.join("/") === name || treeSegments.join("/").startsWith(name + "/"))
+      .sort((a, b) => b.length - a.length)[0];
+    if (!linkedBranch && !gitRef) return { source: trimmedSource, gitRef };
+    const inferredGitRef = gitRef ?? linkedBranch;
+    const sparsePath = matchingTreeRelativePath(treeSegments, linkedBranch ?? inferredGitRef);
     return {
       source: `${parsedUrl.origin}/${repoSegments.join("/")}`,
       gitRef: inferredGitRef,
@@ -684,7 +687,7 @@ export function PluginInstallPanel() {
     await waitForNextPaint();
 
     try {
-      const pluginSource = parsePluginSourceInput(source, selectedGitRef);
+      const pluginSource = parsePluginSourceInput(source, selectedGitRef, branches);
       const probeInput = {
         source: pluginSource.source,
         gitRef: pluginSource.gitRef,
@@ -960,7 +963,7 @@ export function PluginInstallPanel() {
             <button
               className={`primary-button repo-form__submit-button${isProbing ? " is-loading" : ""}`}
               type="submit"
-              disabled={!source.trim() || isProbing}
+              disabled={!source.trim() || isProbing || isLoadingBranches}
             >
               {isProbing ? t("install.plugin.probing") : t("install.plugin.probe")}
             </button>

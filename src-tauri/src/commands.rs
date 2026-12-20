@@ -5649,7 +5649,9 @@ fn list_local_git_branches(repo_path: &Path) -> Result<Vec<GitBranchOption>, Str
         .collect())
 }
 
-fn remote_git_branch_refs(clone_url: &str) -> Result<(String, BTreeSet<String>), String> {
+pub(crate) fn remote_git_branch_refs(
+    clone_url: &str,
+) -> Result<(String, BTreeSet<String>), String> {
     let resolved_clone_url = resolve_git_clone_url_with_instead_of(clone_url);
     let output = run_git_remote_command(&[
         "ls-remote",
@@ -5695,7 +5697,7 @@ fn remote_git_branch_refs(clone_url: &str) -> Result<(String, BTreeSet<String>),
     Ok((default_branch, branches))
 }
 
-fn branch_from_tree_segments(
+pub(crate) fn branch_from_tree_segments(
     tree_segments: &[String],
     branches: &BTreeSet<String>,
 ) -> Option<String> {

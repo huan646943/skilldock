@@ -18,6 +18,8 @@ import { waitForNextPaint } from "@/app/utils/wait-for-next-paint";
 import {
   deletePlugin,
   fetchInstalledPlugins,
+  fetchGitRepoBranches,
+  switchPluginBranch,
   fetchLocalPluginStates,
   fetchPluginComponentPreview,
   fetchPluginFileBrowser,
@@ -517,6 +519,11 @@ function getAliasedPluginDisplayName(plugin: PluginSummary) {
 
 function getPluginCanonicalName(plugin: PluginSummary) {
   const manifestName = normalizePluginAlias(plugin.manifestName || "");
+  const scoped = /^@([^/]+)\/([^/]+)$/.exec(manifestName);
+  if (scoped && plugin.installSource === "skilldock" && !plugin.pluginRelativePath
+      && normalizePluginSourceIdentity(plugin.sourceUrl).endsWith(`/${scoped[1]}/${scoped[2]}`)) {
+    return scoped[2];
+  }
   if (manifestName) {
     return manifestName;
   }
@@ -1664,6 +1671,8 @@ export function PluginsRoute(props: PluginsRouteProps = {}) {
   const { t } = useTranslate();
   const { appSettings, defaultOpenToolId, language, toolConfigs } = useSkillWorkspace();
   const { notify } = useNotifications();
+  const [branchMenu, setBranchMenu] = useState<{ root: string; names: string[] } | null>(null);
+  const [branchBusy, setBranchBusy] = useState(false);
   const [plugins, setPlugins] = useState<PluginSummary[]>(() => getRuntimeCachedPlugins() ?? []);
   const [isLoading, setIsLoading] = useState(() => getRuntimeCachedPlugins() === null);
   const [isRefreshing, setIsRefreshing] = useState(() => getPluginScanSessionSnapshot().isScanning);
@@ -1890,9 +1899,7 @@ export function PluginsRoute(props: PluginsRouteProps = {}) {
         }
         setPlugins((current) => {
           const nextPlugins = mergePluginsByInstance(current, refreshedPlugins);
-          if (!shouldUseFixtureData()) {
-            cachePlugins(nextPlugins);
-          }
+          if (!shouldUseFixtureData()) cachePlugins(nextPlugins);
           return nextPlugins;
         });
         setErrorMessage("");
@@ -1925,13 +1932,7 @@ export function PluginsRoute(props: PluginsRouteProps = {}) {
               return;
             }
             pluginStateRefreshGenerationRef.current += 1;
-            setPlugins((current) => {
-              const nextPlugins = mergePluginsByInstance(current, refreshedPlugins);
-              if (!shouldUseFixtureData()) {
-                cachePlugins(nextPlugins);
-              }
-              return nextPlugins;
-            });
+            commitPlugins(refreshedPlugins);
           } catch (error) {
             console.warn("Failed to refresh local plugin states", error);
           }
@@ -3279,6 +3280,36 @@ export function PluginsRoute(props: PluginsRouteProps = {}) {
               </dd>
             </div>
           </dl>
+          {plugin.installSource === "skilldock" && plugin.repoRootPath?.replace(/\\/g, "/").includes("/.skilldock/plugins/") && plugin.sourceUrl && (
+            <div className="repo-form__field">
+              <button type="button" disabled={branchBusy} onClick={async () => {
+                setBranchBusy(true);
+                try {
+                  const branches = await fetchGitRepoBranches({ repoUrl: plugin.sourceUrl });
+                  setBranchMenu({ root: plugin.repoRootPath, names: branches.map((item) => item.name) });
+                } catch (error) { notify({ message: String(error), tone: "error" }); }
+                finally { setBranchBusy(false); }
+              }}>{t("plugins.switchBranch")} · {plugin.currentBranch || plugin.sourceRef}</button>
+              {branchMenu?.root === plugin.repoRootPath && (
+                <select aria-label={t("plugins.switchBranch")} value="" disabled={branchBusy} onChange={async (event) => {
+                  const branch = event.target.value;
+                  setBranchBusy(true);
+                  try {
+                    await switchPluginBranch(plugin.repoRootPath, branch);
+                    setBranchMenu(null);
+                  } catch (error) { notify({ message: String(error), tone: "error" }); }
+                  finally {
+                    try { commitPlugins(await fetchLocalPluginStates()); }
+                    catch (error) { notify({ message: String(error), tone: "error" }); }
+                    setBranchBusy(false);
+                  }
+                }}>
+                  <option value="" disabled>{t("plugins.switchBranch")}</option>
+                  {branchMenu.names.map((name) => <option key={name} value={name}>{name}</option>)}
+                </select>
+              )}
+            </div>
+          )}
           {shouldShowPluginMetadataGrid ? (
             <dl className="tool-list-row__detail-grid plugins-page__metadata-grid">
               {!isAllTabAggregate ? (
