@@ -2787,6 +2787,14 @@ code {
   margin: 0;
 }
 
+.plugin-skill-group__header {
+  width: 100%;
+  background: transparent;
+  border: 0;
+  font: inherit;
+}
+
+.plugin-skill-group__name,
 .skill-group-section__title h3 {
   flex: 0 1 auto;
   min-width: 0;
@@ -4616,6 +4624,7 @@ code {
   flex: 0 0 auto;
 }
 
+.skill-card--grid.plugin-skill-card .skill-card__title-row,
 .skill-card--grid.unmanaged-skill-row .skill-card__title-row {
   padding-right: 0;
 }

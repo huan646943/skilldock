@@ -7,7 +7,8 @@ import { AppSelect } from "@/app/components/AppSelect";
 import { useNotifications } from "@/app/notifications";
 import { useFailureReporter } from "@/app/failure-feedback";
 import { useSkillWorkspace } from "@/features/skills/state/skill-workspace";
-import { fetchGitRepoBranches } from "@/features/skills/api/skill-client";
+import { collectPluginSkills, independentSkillKey, skillSourceKey } from "@/features/skills/utils/plugin-skills";
+import { fetchLocalPluginStates, fetchGitRepoBranches } from "@/features/skills/api/skill-client";
 import type { GitBranchOption, RepoSkillCandidate } from "@/features/skills/state/skill-store";
 import { formatSkillDescription } from "@/features/skills/utils/skill-description";
 
@@ -148,26 +149,32 @@ export function RepoInstallPanel() {
   const normalizedRepoUrl = useMemo(() => normalizeRepoInput(repoInput), [repoInput]);
   const isValid = isValidRepoUrl(normalizedRepoUrl);
   const selectedGitRef = selectedBranch.trim() || undefined;
-  const installedSkillNames = useMemo(
-    () => new Set(installedSkills.map((skill) => skill.name)),
-    [installedSkills],
+  const [provided, setProvided] = useState<ReturnType<typeof collectPluginSkills>>([]);
+  useEffect(() => {
+    let active = true;
+    if (initial.candidates.length) void fetchLocalPluginStates()
+      .then(items => { if (active) setProvided(collectPluginSkills(items)); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
+  const pluginByPath = new Map(provided.filter(item => item.sourceKey).map(item => [item.sourceKey, item]));
+  const providerFor = (candidate: RepoSkillCandidate) => pluginByPath.get(
+    skillSourceKey(normalizedRepoUrl, selectedGitRef || "", candidate.relativePath),
   );
-  const isCandidateInstalled = (candidate: RepoSkillCandidate) => installedSkillNames.has(candidate.name);
-  const hasSelectableCandidates = useMemo(
-    () => candidates.some((candidate) => !installedSkillNames.has(candidate.name)),
-    [candidates, installedSkillNames],
-  );
+  const directSkills = installedSkills.filter(skill => skill.lifecycleSource !== "plugin");
+  const directKeys = new Set(directSkills.map(independentSkillKey).filter(Boolean));
+  const legacyNames = new Set(directSkills.filter(skill => !independentSkillKey(skill)).map(skill => skill.name));
+  const isIndependent = (candidate: RepoSkillCandidate) => legacyNames.has(candidate.name) ||
+    directKeys.has(skillSourceKey(normalizedRepoUrl, selectedGitRef || "", candidate.relativePath));
+  const isCandidateInstalled = (candidate: RepoSkillCandidate) => isIndependent(candidate) || !!providerFor(candidate);
+  const eligiblePaths = new Set(candidates.filter(candidate => !isCandidateInstalled(candidate)).map(candidate => candidate.relativePath));
+  const hasSelectableCandidates = eligiblePaths.size > 0;
   const normalizedCandidateSearchQuery = normalizeCandidateSearch(candidateSearchQuery);
   const filteredCandidates = useMemo(
     () => candidates.filter((candidate) => matchesRepoSkillCandidate(candidate, normalizedCandidateSearchQuery)),
     [candidates, normalizedCandidateSearchQuery],
   );
-  const selectableFilteredCandidatePaths = useMemo(
-    () => filteredCandidates
-      .filter((candidate) => !installedSkillNames.has(candidate.name))
-      .map((candidate) => candidate.relativePath),
-    [filteredCandidates, installedSkillNames],
-  );
+  const selectableFilteredCandidatePaths = filteredCandidates.filter(candidate => eligiblePaths.has(candidate.relativePath)).map(candidate => candidate.relativePath);
   const hasSelectableFilteredCandidates = selectableFilteredCandidatePaths.length > 0;
   const allFilteredCandidatesSelected = hasSelectableFilteredCandidates
     && selectableFilteredCandidatePaths.every((relativePath) => selectedPaths.includes(relativePath));
@@ -242,10 +249,14 @@ export function RepoInstallPanel() {
     await waitForNextPaint();
 
     try {
-      const [discovered] = await Promise.all([
-        discoverRepoSkills(normalizedRepoUrl, selectedGitRef),
+      const ref = selectedGitRef || (await fetchGitRepoBranches({ repoUrl: normalizedRepoUrl }).catch(() => [])).find(item => item.isSelected)?.name;
+      const [discovered, plugins] = await Promise.all([
+        discoverRepoSkills(normalizedRepoUrl, ref),
+        fetchLocalPluginStates(),
         wait(DISCOVERING_MIN_DURATION_MS),
       ]);
+      if (ref) setSelectedBranch(ref);
+      setProvided(collectPluginSkills(plugins));
       setCandidates(discovered);
       setSelectedPaths([]);
     } catch (error) {
@@ -269,7 +280,13 @@ export function RepoInstallPanel() {
     setIsInstalling(true);
     setCloneProgressMessage("正在准备安装...");
     try {
-      await installFromRepo(normalizedRepoUrl, selectedPaths, selectedGitRef);
+      const current = collectPluginSkills(await fetchLocalPluginStates());
+      setProvided(current);
+      const covered = new Set(current.map(item => item.sourceKey).filter(Boolean));
+      const paths = selectedPaths.filter(path => eligiblePaths.has(path) &&
+        !covered.has(skillSourceKey(normalizedRepoUrl, selectedGitRef || "", path)));
+      if (!paths.length) { setSelectedPaths([]); return; }
+      await installFromRepo(normalizedRepoUrl, paths, selectedGitRef);
       notify({ message: t("install.repo.success.selectedInstalled"), tone: "success" });
       setSelectedPaths([]);
     } catch (error) {
@@ -391,7 +408,8 @@ export function RepoInstallPanel() {
           {filteredCandidates.length > 0 ? (
             <div className="repo-install__list">
               {filteredCandidates.map((candidate) => {
-                const selected = selectedPaths.includes(candidate.relativePath);
+                const provider = providerFor(candidate);
+                const selected = eligiblePaths.has(candidate.relativePath) && selectedPaths.includes(candidate.relativePath);
 
                 return (
                   <button
@@ -408,7 +426,8 @@ export function RepoInstallPanel() {
                     <div className="repo-install__option-main">
                       <div className="repo-install__option-title">
                         <h3>{candidate.name}</h3>
-                        {isCandidateInstalled(candidate) ? (
+                        {provider && <span className="repo-install__option-badge">{t("skills.plugin.providedBy", { name: provider.owner.manifestName || provider.owner.name })}{![...provider.hosts.values()].some(Boolean) && " · " + t("plugins.status.disabled")}</span>}
+                        {isIndependent(candidate) ? (
                           <span className="repo-install__option-badge">{t("install.repo.badgeInstalled")}</span>
                         ) : null}
                       </div>
@@ -442,7 +461,7 @@ export function RepoInstallPanel() {
             <button
               className="primary-button"
               type="button"
-              disabled={selectedPaths.length === 0 || isInstalling || !hasSelectableCandidates}
+              disabled={!selectedPaths.some(path => eligiblePaths.has(path)) || isInstalling || !hasSelectableCandidates}
               onClick={() => void handleInstallSelected()}
             >
               {isInstalling ? t("install.repo.installing") : t("install.repo.installSelected")}

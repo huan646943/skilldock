@@ -12730,7 +12730,7 @@ fn resolve_cli_command_path(command: &str) -> Option<String> {
     Some(workspace::display_path_string(&path))
 }
 
-fn find_git_root(path: &Path) -> Option<PathBuf> {
+pub(crate) fn find_git_root(path: &Path) -> Option<PathBuf> {
     let mut current = Some(path);
     while let Some(dir) = current {
         let marker = dir.join(".git");

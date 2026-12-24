@@ -1664,6 +1664,7 @@ function isGitSourceValue(value: string) {
 }
 
 type PluginsRouteProps = {
+  initialOwner?: PluginSummary;
   onGoInstall?: () => void;
   onActiveHostChange?: (hostName: string | null) => void;
 };
@@ -1714,9 +1715,9 @@ export function PluginsRoute(props: PluginsRouteProps = {}) {
   const [previewCollapsedDirectories, setPreviewCollapsedDirectories] = useState<Record<string, boolean>>({});
   const [isPreviewDirty, setIsPreviewDirty] = useState(false);
   const [isPreviewSaving, setIsPreviewSaving] = useState(false);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(props.initialOwner?.manifestName || props.initialOwner?.name || "");
   const [filter, setFilter] = useState<PluginFilter>("all");
-  const [activeHost, setActiveHost] = useState<PluginTabKey>("all");
+  const [activeHost, setActiveHost] = useState<PluginTabKey>(props.initialOwner?.hostTool || "all");
   const [viewMode, setViewMode] = useState<ListGridViewMode>(() =>
     readToolViewPreference("plugins:view-mode"),
   );
@@ -1757,7 +1758,7 @@ export function PluginsRoute(props: PluginsRouteProps = {}) {
   );
   const [sourceHeaderContainer, setSourceHeaderContainer] = useState<HTMLElement | null>(null);
   const isCompactHeader = appSettings?.skillSourceViewStyle === "select";
-  const { expandedId, handleExpandedChange } = useSingleExpandedRow();
+  const { expandedId, handleExpandedChange } = useSingleExpandedRow(props.initialOwner ? getPluginInstanceKey(props.initialOwner) : "");
   const localizedPluginTabs: { key: PluginTabKey; label: string }[] = [
     { key: "all", label: t("plugins.tabs.all") },
     { key: "claude-code", label: "Claude Code" },

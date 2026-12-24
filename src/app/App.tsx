@@ -1,3 +1,4 @@
+import type { PluginSummary } from "@/features/skills/state/skill-store";
 import {
   useCallback,
   useEffect,
@@ -345,6 +346,8 @@ function renderRoute(
   onInstallPluginFromMarketplace: () => void,
   onPluginHostChange: (hostName: string | null) => void,
   activeSkillsSection: SkillsSectionKey,
+  pluginOwner: PluginSummary | undefined,
+  showPlugin: (owner: PluginSummary) => void,
 ) {
   if (route === "tools") {
     return <ToolsRoute />;
@@ -364,7 +367,7 @@ function renderRoute(
   }
   if (route === "plugins") {
     return (
-      <PluginsRoute
+      <PluginsRoute initialOwner={pluginOwner}
         onGoInstall={onInstallPluginFromMarketplace}
         onActiveHostChange={onPluginHostChange}
       />
@@ -382,7 +385,7 @@ function renderRoute(
   }
 
   return (
-    <SkillsRoute
+    <SkillsRoute onShowPlugin={showPlugin}
       activeSourceId={activeSkillSourceId}
       onActiveSourceIdChange={onActiveSkillSourceIdChange}
       focusedManagedSkillName={focusedManagedSkillName}
@@ -624,6 +627,7 @@ function AppContent() {
   const macOSDragRegion = isMacOS ? "" : undefined;
   const brandIconRef = useRef<HTMLDivElement | null>(null);
   const pageContentRef = useRef<HTMLElement | null>(null);
+  const [pluginOwner, setPluginOwner] = useState<PluginSummary>();
   const [activeRoute, setActiveRoute] = useState<RouteKey>("skills");
   const [activeSkillsSection, setActiveSkillsSection] =
     useState<SkillsSectionKey>("skills");
@@ -1162,6 +1166,7 @@ function AppContent() {
                   className={`nav-item${selected ? " is-selected" : ""}`}
                   type="button"
                   onClick={() => {
+                    setPluginOwner(undefined);
                     setActiveRoute(route.key);
                     if (route.key === "skills") {
                       setActiveSkillsSection("skills");
@@ -1492,6 +1497,8 @@ function AppContent() {
               handleOpenPluginInstall,
               setActivePluginHostName,
               activeSkillsSection,
+              pluginOwner,
+              owner => { setPluginOwner(owner); setActiveRoute("plugins"); },
             )}
           </RouteErrorBoundary>
         </section>

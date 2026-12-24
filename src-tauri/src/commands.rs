@@ -35,8 +35,8 @@ use crate::library::{
     remove_reserved_workspace_symlinks_from_all_tools, remove_skill_link_entry,
     remove_skill_symlink, remove_tool_skill_entry, repo_cache_directory_root,
     resolve_clone_url_http_first, resolve_git_clone_url_with_instead_of, sanitize_storage_name,
-    skill_directory, summarize_git_error, tree_relative_path_for_branch,
-    with_temporary_discovery_repo_resolved, CloneProgressCallback, RemoteCloneCandidate,
+    skill_directory, summarize_git_error, with_temporary_discovery_repo_resolved,
+    CloneProgressCallback, RemoteCloneCandidate,
 };
 use crate::models::{
     AppSettings, GitAccountSummary, GitBranchOption, GitChangeFile, LocalInstallSkillCandidate,
@@ -5938,14 +5938,6 @@ fn selected_repo_branch(
     spec.branch_hint.clone()
 }
 
-fn selected_repo_path_hint(spec: &RepoInstallSpec, branch: Option<&str>) -> Option<String> {
-    if let Some(resolved_path) = tree_relative_path_for_branch(&spec.tree_segments, branch) {
-        return resolved_path.map(|path| path.to_string_lossy().to_string());
-    }
-
-    spec.path_hint.clone()
-}
-
 fn normalize_optional_git_ref(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -5955,21 +5947,9 @@ fn normalize_optional_git_ref(value: &str) -> Option<String> {
     }
 }
 
-fn scan_repo_skill_candidates(
-    repo_root: &Path,
-    path_hint: Option<&str>,
-) -> Result<Vec<RepoSkillCandidate>, String> {
-    let scan_root = if let Some(path) = path_hint {
-        repo_root.join(path)
-    } else {
-        repo_root.to_path_buf()
-    };
-    if !scan_root.exists() {
-        return Err("指定的仓库路径不存在，无法识别技能。".into());
-    }
-
+fn scan_repo_skill_candidates(repo_root: &Path) -> Result<Vec<RepoSkillCandidate>, String> {
     let mut candidates = Vec::new();
-    collect_repo_skill_candidates(repo_root, &scan_root, &mut candidates)?;
+    collect_repo_skill_candidates(repo_root, repo_root, &mut candidates)?;
     candidates.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     Ok(candidates)
 }
@@ -6982,32 +6962,18 @@ pub async fn discover_repo_skills(
         let spec = parse_repo_install_spec(&repo_url)?;
         let clone_url = resolve_repo_clone_url_for_network(&spec, git_ref.as_deref())?;
         let selected_branch = selected_repo_branch(&spec, &clone_url, git_ref.as_deref());
-        let path_hint = selected_repo_path_hint(&spec, selected_branch.as_deref());
-        let sparse_paths = path_hint
-            .as_ref()
-            .map(|path| vec![path.clone()])
-            .unwrap_or_default();
-        let scan_progress = progress.clone();
-        let candidates = if sparse_paths.is_empty() {
-            discover_repo_skills_without_path_hint(
-                &spec,
-                &clone_url,
-                selected_branch.as_deref(),
-                Some(&progress),
-            )?
-        } else {
-            with_temporary_discovery_repo_resolved(
-                &clone_url,
-                selected_branch.as_deref(),
-                &spec.repo_key,
-                &sparse_paths,
-                Some(&progress),
-                |repo_root| {
-                    scan_progress("正在扫描技能目录...");
-                    scan_repo_skill_candidates(repo_root, path_hint.as_deref())
-                },
-            )?
-        };
+        // Git 技能安装按分支扫描整个仓库，链接中的插件目录只用于解析分支。
+        let candidates = with_temporary_discovery_repo_resolved(
+            &clone_url,
+            selected_branch.as_deref(),
+            &spec.repo_key,
+            &[],
+            Some(&progress),
+            |repo_root| {
+                progress("正在扫描技能目录...");
+                scan_repo_skill_candidates(repo_root)
+            },
+        )?;
         if candidates.is_empty() {
             return Err("未在仓库中识别到任何包含 SKILL.md 的技能目录。".into());
         }
@@ -7033,28 +6999,6 @@ pub async fn list_git_repo_branches(repo_url: String) -> Result<Vec<GitBranchOpt
     })
     .await
     .map_err(|error| format!("后台识别仓库分支失败: {error}"))?
-}
-
-fn discover_repo_skills_without_path_hint(
-    spec: &RepoInstallSpec,
-    clone_url: &str,
-    git_ref: Option<&str>,
-    on_progress: Option<&CloneProgressCallback>,
-) -> Result<Vec<RepoSkillCandidate>, String> {
-    // 直接做完整 clone，避免先 sparse["skills"] 探测失败再 fallback 导致双倍网络请求
-    with_temporary_discovery_repo_resolved(
-        clone_url,
-        git_ref,
-        &spec.repo_key,
-        &[],
-        on_progress,
-        |repo_root| {
-            if let Some(cb) = on_progress {
-                cb("正在扫描技能目录...");
-            }
-            scan_repo_skill_candidates(repo_root, None)
-        },
-    )
 }
 
 #[tauri::command]
@@ -9049,10 +8993,9 @@ mod tests {
         remove_matching_skill_distribution, remove_trusted_project_paths, repo_clone_candidates,
         resolve_skill_install_name, resolve_startup_installed_skills, run_git_command,
         save_marketplace_cache, scan_local_install_skill_candidates, scan_repo_skill_candidates,
-        selected_repo_path_hint, set_skill_all_tool_statuses_blocking,
-        set_tool_skill_statuses_blocking, should_use_skills_sh_homepage_page, tool_name_to_id,
-        update_skill_blocking, update_skill_repo, MARKETPLACE_CACHE_VERSION,
-        REFRESH_GIT_STATES_CONCURRENCY,
+        set_skill_all_tool_statuses_blocking, set_tool_skill_statuses_blocking,
+        should_use_skills_sh_homepage_page, tool_name_to_id, update_skill_blocking,
+        update_skill_repo, MARKETPLACE_CACHE_VERSION, REFRESH_GIT_STATES_CONCURRENCY,
     };
 
     use crate::agent_skills_cli::{AgentSkillUpdateCheck, AgentSkillsCliStatus, CliSkillEntry};
@@ -11179,7 +11122,7 @@ mod tests {
         fs::write(nested_skill.join("SKILL.md"), "# multi-search-engine")
             .expect("write nested SKILL");
 
-        let candidates = scan_repo_skill_candidates(&repo_root, None).expect("scan repo skills");
+        let candidates = scan_repo_skill_candidates(&repo_root).expect("scan repo skills");
         let candidate_paths = candidates
             .into_iter()
             .map(|candidate| candidate.relative_path)
@@ -11633,8 +11576,11 @@ mod tests {
         assert_eq!(spec.source_type, "gitlab");
         assert_eq!(spec.branch_hint.as_deref(), Some("feature"));
         assert_eq!(
-            selected_repo_path_hint(&spec, Some("feature/FEATURE-123")),
-            None
+            crate::library::tree_relative_path_for_branch(
+                &spec.tree_segments,
+                Some("feature/FEATURE-123")
+            ),
+            Some(None)
         );
     }
 

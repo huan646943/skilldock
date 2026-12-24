@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { PLUGIN_SKILL_SOURCE_ID } from "../utils/plugin-skills";
 import { useTranslate } from "@/app/i18n";
 import type { SkillSourceViewStyle, ToolConfig } from "@/features/skills/state/skill-store";
 import { getMonogramLabel } from "@/features/skills/utils/monogram";
@@ -13,6 +14,7 @@ const MAX_VISIBLE_TOOL_SOURCES = 5;
 type SkillSourceSwitcherProps = {
   activeSourceId: SkillSourceId;
   managedCount: number;
+  pluginCount: number;
   sourceStyle: SkillSourceViewStyle;
   tools: ToolConfig[];
   toolCounts: Map<string, number>;
@@ -65,7 +67,7 @@ export function SkillSourceSwitcher(props: SkillSourceSwitcherProps) {
   const visibleToolIds = useMemo(() => new Set(visibleTools.map((tool) => tool.id)), [visibleTools]);
   const hiddenTools = tools.filter((tool) => !visibleToolIds.has(tool.id));
   const activeTool = tools.find((tool) => tool.id === activeSourceId) ?? null;
-  const activeCount = activeTool ? toolCounts.get(activeTool.id) ?? 0 : managedCount;
+  const activeCount = activeTool ? toolCounts.get(activeTool.id) ?? 0 : activeSourceId === PLUGIN_SKILL_SOURCE_ID ? props.pluginCount : managedCount;
 
   useEffect(() => {
     setIsMenuOpen(false);
@@ -101,8 +103,9 @@ export function SkillSourceSwitcher(props: SkillSourceSwitcherProps) {
     onSourceChange(sourceId);
   }
 
-  function renderManagedSourceButton(className = "skills-source-tab") {
-    const isSelected = activeSourceId === MANAGED_SKILL_SOURCE_ID;
+  function renderManagedSourceButton(className = "skills-source-tab", source = MANAGED_SKILL_SOURCE_ID) {
+    const label = t(source === PLUGIN_SKILL_SOURCE_ID ? "skills.plugin.source" : "skills.source.managedLibrary");
+    const isSelected = activeSourceId === source;
     const isMenuItem = className.includes("menu-item");
     return (
       <button
@@ -110,14 +113,14 @@ export function SkillSourceSwitcher(props: SkillSourceSwitcherProps) {
         type="button"
         role={isMenuItem ? "menuitem" : "tab"}
         aria-selected={isMenuItem ? undefined : isSelected}
-        title={t("skills.source.managedLibrary")}
-        onClick={() => handleSourceChange(MANAGED_SKILL_SOURCE_ID)}
+        title={label}
+        onClick={() => handleSourceChange(source)}
       >
         <span className="skills-source-tab__logo skills-source-tab__logo--managed" aria-hidden="true">
           <ManagedLibraryIcon />
         </span>
-        <span>{t("skills.source.managedLibrary")}</span>
-        <span className="skills-source-tab__count">{managedCount}</span>
+        <span>{label}</span>
+        <span className="skills-source-tab__count">{source === PLUGIN_SKILL_SOURCE_ID ? props.pluginCount : managedCount}</span>
       </button>
     );
   }
@@ -160,13 +163,14 @@ export function SkillSourceSwitcher(props: SkillSourceSwitcherProps) {
                 <ManagedLibraryIcon />
               </span>
             )}
-            <span>{activeTool?.name ?? t("skills.source.managedLibrary")}</span>
+            <span>{activeTool?.name ?? t(activeSourceId === PLUGIN_SKILL_SOURCE_ID ? "skills.plugin.source" : "skills.source.managedLibrary")}</span>
             <span className="skills-source-tab__count">{activeCount}</span>
             <span className="skills-source-select-trigger__chevron" aria-hidden="true">⌄</span>
           </button>
           {isMenuOpen ? (
             <div className="skills-source-menu__popover" role="menu">
               {renderManagedSourceButton("skills-source-menu-item")}
+              {renderManagedSourceButton("skills-source-menu-item", PLUGIN_SKILL_SOURCE_ID)}
               {tools.map((tool) => renderToolSourceButton(tool, "skills-source-menu-item"))}
             </div>
           ) : null}
@@ -179,6 +183,7 @@ export function SkillSourceSwitcher(props: SkillSourceSwitcherProps) {
     <div className={`skills-source-tabs-row skills-source-tabs-row--${sourceStyle}`}>
       <div className="skills-source-tabs" role="tablist" aria-label={t("skills.source.tabs.aria")}>
         {renderManagedSourceButton()}
+        {renderManagedSourceButton("skills-source-tab", PLUGIN_SKILL_SOURCE_ID)}
         {visibleTools.map((tool) => renderToolSourceButton(tool))}
         {hiddenTools.length > 0 ? (
           <div className="skills-source-menu" ref={menuRef}>

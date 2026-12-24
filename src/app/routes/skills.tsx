@@ -1,3 +1,4 @@
+import type { PluginSummary } from "@/features/skills/state/skill-store";
 import { SkillListPage } from "@/features/skills/components/SkillListPage";
 import type {
   ManagedSkillOwnerFilter,
@@ -11,6 +12,7 @@ import type { SkillTagFilter } from "@/features/skills/utils/skill-tag-filter";
 type SkillsRouteProps = {
   activeSourceId: SkillSourceId;
   onActiveSourceIdChange: (sourceId: SkillSourceId) => void;
+  onShowPlugin?: (owner: PluginSummary) => void;
   focusedManagedSkillName: string;
   onShowManagedSkill: (skillName: string) => void;
   onImportFromLocal?: () => void;
@@ -36,6 +38,7 @@ export function SkillsRoute(props: SkillsRouteProps) {
       activeSourceId={props.activeSourceId}
       onActiveSourceIdChange={props.onActiveSourceIdChange}
       focusedManagedSkillName={props.focusedManagedSkillName}
+      onShowPlugin={props.onShowPlugin}
       onShowManagedSkill={props.onShowManagedSkill}
       onImportFromLocal={props.onImportFromLocal}
       onInstallFromGit={props.onInstallFromGit}

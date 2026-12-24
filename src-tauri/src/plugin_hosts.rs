@@ -1008,6 +1008,12 @@ fn lockfile_plugin_summary(args: LockfileSummaryArgs) -> PluginSummary {
         summary.status = "scan-error".into();
         summary.status_text = "插件安装目录不存在".into();
     }
+    if let Some(repo) = crate::plugin_manager::find_git_root(&args.root) {
+        if let Ok(relative) = args.root.strip_prefix(&repo) {
+            summary.plugin_relative_path = relative.to_string_lossy().replace('\\', "/");
+            summary.repo_root_path = repo.to_string_lossy().into_owned();
+        }
+    }
     if !summary.source_url.trim().is_empty() {
         if !source.source_type.trim().is_empty() {
             summary.source_type = source.source_type;

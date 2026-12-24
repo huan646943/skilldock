@@ -1,4 +1,8 @@
+import type { PluginSummary, ToolConfig } from "@/features/skills/state/skill-store";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { getCachedPlugins, subscribePluginsChange } from "../utils/plugin-cache";
+import { collectPluginSkills, independentSkillKey, PLUGIN_SKILL_SOURCE_ID } from "../utils/plugin-skills";
+import { fetchLocalPluginStates, fetchPluginComponentPreview, fetchStartupInstalledPlugins } from "../api/skill-client";
 import { createPortal } from "react-dom";
 import { useFailureReporter } from "@/app/failure-feedback";
 import {
@@ -9,6 +13,8 @@ import {
 import { useBatchSelection } from "@/app/hooks/useBatchSelection";
 import { useTranslate, type TranslationKey } from "@/app/i18n";
 import { useNotifications } from "@/app/notifications";
+import { SkillGridMeta, compareToolsByDisplayOrder } from "./SkillCard";
+import { resolveSkillTagTone } from "../utils/skill-tag-color";
 import { SkillFileDialog } from "@/features/skills/components/SkillFileDialog";
 import { SkillSourceSwitcher } from "@/features/skills/components/SkillSourceSwitcher";
 import { useSkillWorkspace } from "@/features/skills/state/skill-workspace";
@@ -28,12 +34,15 @@ import {
 } from "@/features/skills/utils/skill-source-view";
 
 type SkillSourceViewProps = {
+  isGroupCollapsed: (id: string) => boolean;
+  onToggleGroup: (id: string) => void;
   activeSourceId: SkillSourceId;
   isBatchSelecting: boolean;
   onActiveSourceIdChange: (sourceId: SkillSourceId) => void;
   onBatchSelectingChange: (value: boolean) => void;
   onShowManagedSkill: (skillName: string) => void;
   managementFilter: ToolSkillManagementFilter;
+  onShowPlugin?: (owner: PluginSummary) => void;
   query: string;
   viewMode: SkillViewMode;
 };
@@ -525,6 +534,123 @@ function SkillSourceRow(props: {
   );
 }
 
+type PluginSkill = ReturnType<typeof collectPluginSkills>[number];
+
+function groupSkillsByPlugin(items: PluginSkill[]) {
+  const groups = new Map<string, { id: string; name: string; items: PluginSkill[] }>();
+  for (const item of items) {
+    const { owner } = item;
+    const name = owner.manifestName || owner.name;
+    // 同一插件在不同工具中的包名可能不同，按卡片上的插件标签归组。
+    const id = `plugin:${name.trim().toLowerCase()}`;
+    const group = groups.get(id);
+    if (group) {
+      group.items.push(item);
+    } else {
+      groups.set(id, { id, name, items: [item] });
+    }
+  }
+  return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function PluginSkillCard(props: {
+  item: PluginSkill;
+  layout: "grid" | "list";
+  tools: ToolConfig[];
+  independent: boolean;
+  onShowPlugin: SkillSourceViewProps["onShowPlugin"];
+  onPreview: () => void;
+}) {
+  const { t } = useTranslate();
+  const { item, layout, tools, independent, onShowPlugin, onPreview } = props;
+  const { owner, component, hosts } = item;
+  const pluginName = owner.manifestName || owner.name;
+  const isGrid = layout === "grid";
+  const enabledTools = [...hosts]
+    .filter(([, enabled]) => enabled)
+    .map(([id]) => ({ name: tools.find(tool => tool.id === id)?.name || id }))
+    .sort(compareToolsByDisplayOrder);
+  const source = [owner.sourceType === "git" ? "Git" : owner.sourceLabel, t("skills.plugin.source")]
+    .filter(Boolean).join(" · ");
+  const tag = (
+    <button
+      type="button"
+      className={`skill-card__tag has-tag tag-tone-${resolveSkillTagTone(pluginName)}`}
+      title={pluginName}
+      aria-label={`${t("skills.plugin.viewOwner")} · ${pluginName}`}
+      onClick={event => {
+        event.stopPropagation();
+        onShowPlugin?.(owner);
+      }}
+    >
+      <span className="skill-card__grid-source-text">{pluginName}</span>
+    </button>
+  );
+
+  return (
+    <article className={`skill-card skill-card--${layout} plugin-skill-card`} aria-label={component.name}>
+      <div className="skill-card__header">
+        <div className="skill-card__summary-button" onClick={onPreview}>
+          <div className="skill-card__identity">
+            <SkillSourceMonogram name={component.name} />
+            <div className="skill-card__title-stack">
+              <div className="skill-card__title-row">
+                <h3 title={component.name}>{component.name}</h3>
+                {!isGrid && tag}
+                {!isGrid && <SkillGridMeta enabledTools={enabledTools} />}
+                {independent && (
+                  <span className="status-badge tone-neutral">{t("skills.plugin.independent")}</span>
+                )}
+              </div>
+              <p className="skill-card__summary-description" title={component.description}>
+                {formatSkillDescription(component.description)}
+              </p>
+              {isGrid && <div className="skill-card__tag-slot">{tag}</div>}
+              {isGrid && <SkillGridMeta enabledTools={enabledTools} />}
+            </div>
+          </div>
+        </div>
+        <div className="skill-card__list-actions">
+          {isGrid && (
+            <span className="skill-card__grid-source-label">
+              <span className="skill-card__grid-source-text">{source}</span>
+            </span>
+          )}
+          <button
+            type="button"
+            className="skill-card__icon-button"
+            onClick={onPreview}
+            aria-label={t("skill.card.aria.viewFiles", { name: component.name })}
+            data-tooltip={t("skill.card.tooltip.viewFiles")}
+          >
+            <ViewFileIcon />
+          </button>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+function PluginSkillPreview({ item, onClose }: { item: PluginSkill; onClose: () => void }) {
+  const loaders = useMemo(() => {
+    const load = (componentId: string) => fetchPluginComponentPreview({
+      pluginRoot: item.owner.rootPath,
+      componentId,
+      assetType: "skill",
+    });
+    let initial: Awaited<ReturnType<typeof load>>;
+    return {
+      loadFileBrowser: async () => {
+        initial = await load(item.component.id);
+        return { ...initial, skillName: item.component.name, initialFilePath: initial.path, previewMode: "full" as const };
+      },
+      loadFileContent: async (path: string) => path === initial.path ? initial : load(path),
+    };
+  }, [item]);
+
+  return <SkillFileDialog skill={{ name: item.component.name }} readOnly isOpen onClose={onClose} {...loaders} />;
+}
+
 export function SkillSourceView(props: SkillSourceViewProps) {
   const {
     activeSourceId,
@@ -548,6 +674,38 @@ export function SkillSourceView(props: SkillSourceViewProps) {
     openPathInFinder,
     toolConfigs = [],
   } = useSkillWorkspace();
+  const [provided, setProvided] = useState(() => collectPluginSkills(getCachedPlugins() || []));
+  const [loadError, setLoadError] = useState("");
+  const [preview, setPreview] = useState<PluginSkill | null>(null);
+  const isPluginSource = activeSourceId === PLUGIN_SKILL_SOURCE_ID;
+  useEffect(() => {
+    let request = 0;
+    const load = async () => {
+      const current = ++request;
+      try {
+        const items = await (isPluginSource ? fetchLocalPluginStates() : fetchStartupInstalledPlugins());
+        if (current !== request) return;
+        setProvided(collectPluginSkills(items));
+        setLoadError("");
+      } catch (error) {
+        if (current === request) setLoadError(String(error));
+      }
+    };
+    if (isPluginSource || !getCachedPlugins()) void load();
+    const unsubscribe = subscribePluginsChange(items => {
+      if (!items) return;
+      request++;
+      setProvided(collectPluginSkills(items));
+      setLoadError("");
+    });
+    window.addEventListener("skilldock-refresh-plugin-skills", load);
+    return () => {
+      request++;
+      unsubscribe();
+      window.removeEventListener("skilldock-refresh-plugin-skills", load);
+    };
+  }, [isPluginSource]);
+
   const sourceTools = useMemo(() => listSkillSourceTools(toolConfigs), [toolConfigs]);
   const selectedTool = sourceTools.find((tool) => tool.id === activeSourceId) ?? null;
   const [sourceHeaderContainer, setSourceHeaderContainer] = useState<HTMLElement | null>(null);
@@ -567,6 +725,11 @@ export function SkillSourceView(props: SkillSourceViewProps) {
   const sourceStyle = appSettings?.skillSourceViewStyle ?? "select";
   const selectedRows = selectedTool ? rowsByTool.get(selectedTool.id) ?? [] : [];
   const normalizedQuery = query.trim().toLowerCase();
+  const directKeys = new Set(isPluginSource ? installedSkills.map(independentSkillKey).filter(Boolean) : []);
+  const visiblePluginSkills = isPluginSource ? provided.filter(({ component, owner }) =>
+    [component.name, component.description, owner.name, owner.manifestName]
+      .join(" ").toLowerCase().includes(normalizedQuery)
+  ) : [];
   const visibleRows = selectedRows.filter((item) => {
     const matchesFilter = managementFilter === "all" || item.status === managementFilter;
     const matchesQuery = !normalizedQuery || [item.name, item.description, item.localPath]
@@ -587,7 +750,7 @@ export function SkillSourceView(props: SkillSourceViewProps) {
   }, [sourceStyle]);
 
   useEffect(() => {
-    if (activeSourceId !== MANAGED_SKILL_SOURCE_ID && !selectedTool) {
+    if (activeSourceId !== MANAGED_SKILL_SOURCE_ID && !isPluginSource && !selectedTool) {
       onActiveSourceIdChange(MANAGED_SKILL_SOURCE_ID);
     }
   }, [activeSourceId, onActiveSourceIdChange, selectedTool]);
@@ -744,11 +907,26 @@ export function SkillSourceView(props: SkillSourceViewProps) {
     );
   }
 
+  function renderPluginSkill(item: PluginSkill) {
+    return (
+      <PluginSkillCard
+        key={item.key}
+        item={item}
+        layout={sourceViewMode}
+        tools={toolConfigs}
+        independent={directKeys.has(item.sourceKey)}
+        onShowPlugin={props.onShowPlugin}
+        onPreview={() => setPreview(item)}
+      />
+    );
+  }
+
   const sourceHeader = (
     <div className="skills-source-header">
       <SkillSourceSwitcher
         activeSourceId={activeSourceId}
         managedCount={installedSkills.length}
+        pluginCount={provided.length}
         sourceStyle={sourceStyle}
         tools={sourceTools}
         toolCounts={toolCounts}
@@ -762,6 +940,50 @@ export function SkillSourceView(props: SkillSourceViewProps) {
     <>
       {sourceHeaderContainer ? createPortal(sourceHeader, sourceHeaderContainer) : sourceHeader}
 
+      {isPluginSource && (
+        <>
+          {loadError && <p role="alert">{loadError}</p>}
+          {!loadError && !visiblePluginSkills.length && (
+            <div className="panel-card empty-state">
+              <h3>{t(normalizedQuery ? "skills.empty.noMatchTitle" : "skills.plugin.empty")}</h3>
+            </div>
+          )}
+          <div className={`card-list${sourceViewMode === "grid" ? " skill-source-card-grid" : ""}`}>
+            {viewMode === "grouped" ? groupSkillsByPlugin(visiblePluginSkills).map(group => {
+              const collapsed = props.isGroupCollapsed(group.id);
+              return (
+                <section key={group.id} className="skill-group-section skill-group-section--default">
+                  <button
+                    type="button"
+                    className="skill-group-section__header plugin-skill-group__header"
+                    aria-expanded={!collapsed}
+                    onClick={() => props.onToggleGroup(group.id)}
+                  >
+                    <span className="skill-group-section__title">
+                      <span className="skill-group-section__icon" aria-hidden="true">
+                        {getMonogramLabel(group.name)}
+                      </span>
+                      <span className="skill-group-section__name-row">
+                        <span className="plugin-skill-group__name">{group.name}</span>
+                        <span className="skill-group-section__count">
+                          {t("skills.group.count", { count: group.items.length })}
+                        </span>
+                      </span>
+                    </span>
+                    <span className="skill-group-section__toggle" aria-hidden="true">
+                      <span className={`skill-group-section__chevron${collapsed ? " is-collapsed" : ""}`}>⌄</span>
+                    </span>
+                  </button>
+                  {!collapsed && (
+                    <div className="skill-group-section__list">{group.items.map(renderPluginSkill)}</div>
+                  )}
+                </section>
+              );
+            }) : visiblePluginSkills.map(renderPluginSkill)}
+          </div>
+          {preview && <PluginSkillPreview item={preview} onClose={() => setPreview(null)} />}
+        </>
+      )}
       {selectedTool ? (
         <>
           {batchSelection.isSelecting ? (

@@ -382,8 +382,8 @@ export function ToolListPageShell(props: ToolListPageShellProps) {
   );
 }
 
-export function useSingleExpandedRow() {
-  const [expandedId, setExpandedId] = useState("");
+export function useSingleExpandedRow(initialId = "") {
+  const [expandedId, setExpandedId] = useState(initialId);
 
   async function handleExpandedChange(
     id: string,

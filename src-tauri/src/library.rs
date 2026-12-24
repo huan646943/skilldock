@@ -1107,7 +1107,12 @@ fn apply_discovery_cache_sparse_paths(
     repo_dir: &Path,
     sparse_paths: &[String],
 ) -> Result<(), String> {
-    if !sparse_paths.is_empty() {
+    if sparse_paths.is_empty() {
+        // 上次插件扫描可能仅检出了子目录，即使提交未变化也要恢复完整工作树。
+        if repo_dir.join(".git/info/sparse-checkout").is_file() {
+            run_git_in_dir(repo_dir, &["sparse-checkout", "disable"])?;
+        }
+    } else {
         configure_sparse_checkout(repo_dir, sparse_paths, false)?;
         run_git_in_dir(repo_dir, &["checkout", "--quiet"])?;
     }
@@ -3323,6 +3328,27 @@ mod tests {
         first.join().expect("first thread should finish");
         second.join().expect("second thread should finish");
         assert!(!second_entered_during_first_hold.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn discovery_repo_cache_restores_other_skills_after_plugin_scan() {
+        let repo = temp_test_dir("discovery-sparse-to-full");
+        run_git_test(&repo, &["init", "-b", "main"]);
+        run_git_test(&repo, &["config", "user.name", "SkillDock Test"]);
+        run_git_test(&repo, &["config", "user.email", "skilldock@example.com"]);
+        for dir in ["plugin/skills/review", "agent/design"] {
+            fs::create_dir_all(repo.join(dir)).unwrap();
+            fs::write(repo.join(dir).join("SKILL.md"), "# skill").unwrap();
+        }
+        run_git_test(&repo, &["add", "."]);
+        run_git_test(&repo, &["commit", "-m", "mixed skills"]);
+
+        super::apply_discovery_cache_sparse_paths(&repo, &["plugin".into()]).unwrap();
+        assert!(!repo.join("agent/design/SKILL.md").exists());
+        super::apply_discovery_cache_sparse_paths(&repo, &[]).unwrap();
+        assert!(repo.join("agent/design/SKILL.md").is_file());
+        assert!(repo.join("plugin/skills/review/SKILL.md").is_file());
+        let _ = fs::remove_dir_all(repo);
     }
 
     #[test]

@@ -89,7 +89,36 @@ function SummaryToolIcon({ toolName }: { toolName: string }) {
   );
 }
 
-function compareToolsByDisplayOrder(left: { name: string }, right: { name: string }) {
+export function SkillGridMeta({ enabledTools }: { enabledTools: { name: string }[] }) {
+  const { t } = useTranslate();
+  const gridSummaryTools = enabledTools.slice(0, GRID_SUMMARY_TOOL_LIMIT);
+  const gridSummaryToolExtraCount = enabledTools.length - gridSummaryTools.length;
+  const summaryToolsLabel = enabledTools.length > 0
+    ? t("skill.card.enabledTools", { tools: enabledTools.map((tool) => tool.name).join("、") })
+    : t("skill.card.enabledToolsNone");
+  const enabledToolsCountLabel = enabledTools.length > 0
+    ? t("skill.card.enabledCount", { count: enabledTools.length })
+    : t("skill.card.disabled");
+  return (
+    <div className="skill-card__grid-meta">
+      <span className={`status-badge skill-card__grid-enabled-badge ${enabledTools.length > 0 ? "tone-info" : "tone-neutral"}`}>
+        {enabledToolsCountLabel}
+      </span>
+      <div className="skill-card__summary-tools" aria-label={summaryToolsLabel}>
+        {gridSummaryTools.map((tool) => (
+          <SummaryToolIcon key={tool.name} toolName={tool.name} />
+        ))}
+        {gridSummaryToolExtraCount > 0 ? (
+          <span className="skill-card__tool-tag skill-card__tool-tag--extra">
+            +{gridSummaryToolExtraCount}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export function compareToolsByDisplayOrder(left: { name: string }, right: { name: string }) {
   const rankDelta = getToolDisplayRank(left.name) - getToolDisplayRank(right.name);
   if (rankDelta !== 0) {
     return rankDelta;
@@ -315,8 +344,6 @@ export function SkillCard({
   const totalToolCount = skillTools.length;
   const allToolsEnabled = totalToolCount > 0 && enabledTools.length === totalToolCount;
   const hasPartiallyEnabledTools = enabledTools.length > 0 && !allToolsEnabled;
-  const gridSummaryTools = enabledTools.slice(0, GRID_SUMMARY_TOOL_LIMIT);
-  const gridSummaryToolExtraCount = enabledTools.length - gridSummaryTools.length;
   const summaryToolsLabel = enabledTools.length > 0
     ? t("skill.card.enabledTools", { tools: enabledTools.map((tool) => tool.name).join("、") })
     : t("skill.card.enabledToolsNone");
@@ -889,21 +916,7 @@ export function SkillCard({
                       <div className="skill-card__tag-slot">{tagAction}</div>
                     ) : null}
                     {isGridLayout ? (
-                      <div className="skill-card__grid-meta">
-                        <span className={`status-badge skill-card__grid-enabled-badge ${enabledTools.length > 0 ? "tone-info" : "tone-neutral"}`}>
-                          {enabledToolsCountLabel}
-                        </span>
-                        <div className="skill-card__summary-tools" aria-label={summaryToolsLabel}>
-                          {gridSummaryTools.map((tool) => (
-                            <SummaryToolIcon key={tool.name} toolName={tool.name} />
-                          ))}
-                          {gridSummaryToolExtraCount > 0 ? (
-                            <span className="skill-card__tool-tag skill-card__tool-tag--extra">
-                              +{gridSummaryToolExtraCount}
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
+                      <SkillGridMeta enabledTools={enabledTools} />
                     ) : null}
                   </div>
                 </div>

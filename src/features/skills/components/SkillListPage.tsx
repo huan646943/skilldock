@@ -1,3 +1,4 @@
+import type { PluginSummary } from "@/features/skills/state/skill-store";
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { SearchFieldIcon } from "@/app/components/SearchFieldIcon";
 import { useTranslate } from "@/app/i18n";
@@ -10,6 +11,7 @@ import {
   hasEnabledTool,
 } from "@/features/skills/state/skill-selectors";
 import { SkillCard } from "@/features/skills/components/SkillCard";
+import { PLUGIN_SKILL_SOURCE_ID } from "../utils/plugin-skills";
 import { SkillSourceView } from "@/features/skills/components/SkillSourceView";
 import { useSkillWorkspace } from "@/features/skills/state/skill-workspace";
 import { groupSkillsBySource, groupSkillsByTag } from "@/features/skills/utils/skill-groups";
@@ -408,6 +410,8 @@ export function SkillListToolbar(props: SkillToolbarProps) {
     { value: "tag", label: t("skills.group.mode.tag") },
   ];
   const isManagedSource = activeSourceId === MANAGED_SKILL_SOURCE_ID;
+  const isPluginSource = activeSourceId === PLUGIN_SKILL_SOURCE_ID;
+  const showList = viewMode === "list" || (viewMode === "grouped" && !isManagedSource && !isPluginSource);
   const managedFilterValue = statusFilter;
   const isRefreshLoading = isManagedSource ? isWorkspaceRefreshing : isToolSourceRefreshing;
   const updateAllButtonLabel = updatableSkillCount > 0
@@ -451,6 +455,7 @@ export function SkillListToolbar(props: SkillToolbarProps) {
     }
 
     try {
+      if (activeSourceId === PLUGIN_SKILL_SOURCE_ID) { window.dispatchEvent(new Event("skilldock-refresh-plugin-skills")); return; }
       if (isManagedSource) {
         await refreshWorkspace({ showRefreshing: true });
         return;
@@ -526,9 +531,9 @@ export function SkillListToolbar(props: SkillToolbarProps) {
       </label>
       <div className="skills-view-toggle" role="group" aria-label={t("skills.view.aria")}>
         <button
-          className={`skills-view-toggle__button${viewMode === "list" || (!isManagedSource && viewMode === "grouped") ? " is-active" : ""}`}
+          className={`skills-view-toggle__button${showList ? " is-active" : ""}`}
           type="button"
-          aria-pressed={viewMode === "list" || (!isManagedSource && viewMode === "grouped")}
+          aria-pressed={showList}
           aria-label={t("skills.view.list")}
           data-tooltip={t("skills.view.list")}
           onClick={() => onViewModeChange("list")}
@@ -545,6 +550,18 @@ export function SkillListToolbar(props: SkillToolbarProps) {
         >
           <GridIcon />
         </button>
+        {isPluginSource && (
+          <button
+            className={`skills-view-toggle__button${viewMode === "grouped" ? " is-active" : ""}`}
+            type="button"
+            aria-pressed={viewMode === "grouped"}
+            aria-label={t("skills.group.mode.plugin")}
+            data-tooltip={t("skills.group.mode.plugin")}
+            onClick={() => onViewModeChange("grouped")}
+          >
+            <GroupIcon />
+          </button>
+        )}
         {isManagedSource ? (
           <div className={`skills-group-view-control${viewMode === "grouped" ? " is-active" : ""}`}>
             <button
@@ -576,7 +593,7 @@ export function SkillListToolbar(props: SkillToolbarProps) {
           </div>
         ) : null}
       </div>
-      <div className="skill-status-filter">
+      {activeSourceId !== PLUGIN_SKILL_SOURCE_ID && <div className="skill-status-filter">
         <span className="sr-only">{t(isManagedSource ? "skills.filter.aria" : "skills.source.filter.aria")}</span>
         <span className="skill-status-filter__icon" aria-hidden="true">
           <FilterIcon />
@@ -605,7 +622,7 @@ export function SkillListToolbar(props: SkillToolbarProps) {
             minMenuWidth={96}
           />
         )}
-      </div>
+      </div>}
       {isManagedSource && hasTagFilters ? (
         <div
           ref={tagFilterControlRef}
@@ -677,11 +694,11 @@ export function SkillListToolbar(props: SkillToolbarProps) {
           ) : null}
         </div>
       ) : null}
-      <BatchModeButton
+      {activeSourceId !== PLUGIN_SKILL_SOURCE_ID && <BatchModeButton
         isSelecting={isBatchSelecting}
         label={t(isBatchSelecting ? "batch.mode.exit" : "batch.mode.enter")}
         onClick={() => onBatchSelectingChange(!isBatchSelecting)}
-      />
+      />}
       <button
         className={`secondary-button secondary-button--compact skills-toolbar-button skills-toolbar-button--refresh${isRefreshLoading ? " is-loading" : ""}`}
         type="button"
@@ -716,6 +733,7 @@ export function SkillListToolbar(props: SkillToolbarProps) {
 type SkillListPageProps = {
   activeSourceId?: SkillSourceId;
   onActiveSourceIdChange?: (sourceId: SkillSourceId) => void;
+  onShowPlugin?: (owner: PluginSummary) => void;
   focusedManagedSkillName?: string;
   onShowManagedSkill?: (skillName: string) => void;
   onImportFromLocal?: () => void;
@@ -1048,10 +1066,13 @@ export function SkillListPage(props: SkillListPageProps) {
   return (
     <div className="skills-page">
       <SkillSourceView
+        isGroupCollapsed={isGroupCollapsed}
+        onToggleGroup={toggleGroup}
         activeSourceId={activeSourceId}
         isBatchSelecting={isBatchSelecting}
         onActiveSourceIdChange={onActiveSourceIdChange}
         onBatchSelectingChange={onBatchSelectingChange}
+        onShowPlugin={props.onShowPlugin}
         onShowManagedSkill={onShowManagedSkill}
         managementFilter={managementFilter}
         query={deferredQuery}
