@@ -107,9 +107,11 @@ const RELEASE_NOTE_COVERAGE_RULES = [
     pathPatterns: [
       /^src-tauri\/src\/(?:agent_skills_cli|clawhub_market|commands|library|models|skillhub_market|state)\.rs$/,
       /^src\/app\/routes\/skills\.tsx$/,
+      /^src\/features\/install\/components\/RepoInstallPanel\.tsx$/,
       /^src\/features\/skills\//,
     ],
     addedPathPatterns: [
+      /^src\/features\/skills\/utils\/plugin-skills\.ts$/,
       /^src\/features\/skills\/utils\/skill-tag-color\.ts$/,
       /^src\/features\/skills\/utils\/skill-tag-filter\.ts$/,
     ],
