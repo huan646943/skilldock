@@ -456,8 +456,7 @@ fn install_skill_package(
     if !description.trim().is_empty() {
         installed_skill.description = description;
     }
-    installed_skill =
-        apply_skill_install_activation(normalize_skill_tools(&installed_skill), &installed_skills)?;
+    installed_skill = apply_skill_install_activation(normalize_skill_tools(&installed_skill))?;
     persist_skill_timestamps(&installed_skill);
     installed_skills.insert(0, installed_skill.clone());
     save_installed_skills(&installed_skills)?;

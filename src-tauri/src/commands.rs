@@ -3538,8 +3538,7 @@ fn normalize_installed_skill_source_url(skill: &SkillSummary) -> SkillSummary {
 }
 
 pub(crate) fn apply_skill_install_activation(
-    skill: SkillSummary,
-    installed_skills: &[SkillSummary],
+    mut skill: SkillSummary,
 ) -> Result<SkillSummary, String> {
     let app_settings = load_app_settings();
     if normalize_skill_install_activation(&app_settings.skill_install_activation)
@@ -3548,61 +3547,25 @@ pub(crate) fn apply_skill_install_activation(
         return Ok(skill);
     }
 
-    enable_skill_for_all_installed_tools(skill, installed_skills)
-}
-
-fn enable_skill_for_all_installed_tools(
-    skill: SkillSummary,
-    installed_skills: &[SkillSummary],
-) -> Result<SkillSummary, String> {
-    let installed_tool_configs = build_tool_configs()
+    // 仅下发本次安装的技能，避免其他技能的目录冲突阻断自动启用。
+    let mut tools = Vec::new();
+    for config in build_tool_configs()
         .into_iter()
         .filter(|tool| tool.status_label == "已安装" && supports_skill_sync_for_tool(&tool.id))
-        .collect::<Vec<_>>();
-    if installed_tool_configs.is_empty() {
-        return Ok(skill);
+    {
+        let tool_skills_path = get_tool_skills_path(&config.id)?;
+        let enabled = apply_skill_tool_distribution(&skill, &tool_skills_path, true).is_ok();
+        tools.push(ToolSyncStatus {
+            name: canonical_tool_display_name(&config.name),
+            status_label: if enabled { "已启用" } else { "未启用" }.into(),
+        });
     }
-
-    let mut updated_skill = normalize_skill_tools(&skill);
-    let normalized_existing_skills = installed_skills
+    skill.synced_tool_count = tools
         .iter()
-        .map(normalize_skill_tools)
-        .collect::<Vec<_>>();
-    for tool_config in installed_tool_configs {
-        if !updated_skill
-            .tools
-            .iter()
-            .any(|tool| tool.name == tool_config.name)
-        {
-            continue;
-        }
-
-        let tool_skills_path = get_tool_skills_path(&tool_config.id)?;
-        let _ = remove_reserved_workspace_entries(&tool_skills_path);
-        let skill_name = updated_skill.name.clone();
-        let tool_name = tool_config.name.clone();
-        set_skill_tool_enabled_status(
-            std::slice::from_mut(&mut updated_skill),
-            &skill_name,
-            &tool_name,
-            true,
-        )?;
-        let mut enabled_skills = enabled_skills_for_tool(&normalized_existing_skills, &tool_name)
-            .into_iter()
-            .filter(|skill| skill.name != updated_skill.name)
-            .collect::<Vec<_>>();
-        enabled_skills.push(updated_skill.clone());
-        if reconcile_tool_skill_symlinks(&tool_skills_path, &enabled_skills).is_err() {
-            set_skill_tool_enabled_status(
-                std::slice::from_mut(&mut updated_skill),
-                &skill_name,
-                &tool_name,
-                false,
-            )?;
-        }
-    }
-
-    Ok(updated_skill)
+        .filter(|tool| tool_status_is_enabled(&tool.status_label))
+        .count();
+    skill.tools = tools;
+    Ok(skill)
 }
 
 fn recover_missing_managed_skills(
@@ -3844,19 +3807,6 @@ pub(crate) fn backup_skill_tool_states(
                 .collect()
         })
         .collect()
-}
-
-fn set_skill_tool_enabled_status(
-    installed_skills: &mut [SkillSummary],
-    skill_name: &str,
-    tool_name: &str,
-    enabled: bool,
-) -> Result<SkillSummary, String> {
-    let skill_index = installed_skills
-        .iter_mut()
-        .position(|skill| skill.name == skill_name)
-        .ok_or_else(|| format!("未找到技能 {skill_name}"))?;
-    set_skill_tool_enabled_status_at_index(installed_skills, skill_index, tool_name, enabled)
 }
 
 fn set_skill_tool_enabled_status_at_index(
@@ -6814,7 +6764,7 @@ pub async fn install_skill_from_market(skill: MarketplaceSkill) -> Result<SkillS
 fn finalize_clawhub_market_install(installed_skill: SkillSummary) -> Result<SkillSummary, String> {
     let mut installed_skills = load_installed_skills(&default_installed_skills());
     let normalized_skill = normalize_skill_tools(&installed_skill);
-    let installed_skill = apply_skill_install_activation(normalized_skill, &installed_skills)?;
+    let installed_skill = apply_skill_install_activation(normalized_skill)?;
     persist_skill_timestamps(&installed_skill);
     installed_skills.retain(|skill| {
         skill.name != installed_skill.name
@@ -6894,7 +6844,7 @@ fn install_skill_from_market_blocking(skill: MarketplaceSkill) -> Result<SkillSu
     if let Ok(Some(description)) = description_handle.join() {
         installed_skill.description = description;
     }
-    installed_skill = apply_skill_install_activation(installed_skill, &installed_skills)?;
+    installed_skill = apply_skill_install_activation(installed_skill)?;
     persist_skill_timestamps(&installed_skill);
     installed_skills.retain(|skill| skill.name != installed_skill.name);
     installed_skills.insert(0, installed_skill.clone());
@@ -6941,7 +6891,7 @@ pub fn install_skill_from_repo(repo_url: &str) -> Result<SkillSummary, String> {
     };
 
     let installed_skill = enrich_skill_with_git_state(&normalize_skill_tools(&installed_skill));
-    let installed_skill = apply_skill_install_activation(installed_skill, &installed_skills)?;
+    let installed_skill = apply_skill_install_activation(installed_skill)?;
     persist_skill_timestamps(&installed_skill);
     installed_skills.retain(|skill| skill.name != installed_skill.name);
     installed_skills.insert(0, installed_skill.clone());
@@ -7297,7 +7247,7 @@ fn install_selected_repo_skills_blocking(
             &normalize_skill_tools(&installed_skill),
             selected_branch_arc.as_deref(),
         );
-        let enriched = apply_skill_install_activation(enriched, &installed_skills)?;
+        let enriched = apply_skill_install_activation(enriched)?;
         persist_skill_timestamps(&enriched);
         installed_skills.retain(|skill| skill.name != enriched.name);
         installed_skills.insert(0, enriched.clone());
@@ -7434,7 +7384,7 @@ fn install_local_skill_from_source_dir(
     cleanup_local_skill_install_on_error(&target_dir, cleanup_on_error, || {
         let installed_skill = enrich_skill_with_git_state(&normalize_skill_tools(&installed_skill));
         let mut installed_skills = load_installed_skills(&default_installed_skills());
-        let installed_skill = apply_skill_install_activation(installed_skill, &installed_skills)?;
+        let installed_skill = apply_skill_install_activation(installed_skill)?;
         persist_skill_timestamps(&installed_skill);
         installed_skills.retain(|skill| skill.name != installed_skill.name);
         installed_skills.insert(0, installed_skill.clone());
@@ -7932,8 +7882,7 @@ pub fn import_local_skill(local_path: &str) -> Result<SkillSummary, String> {
 
             let installed_skill =
                 enrich_skill_with_git_state(&normalize_skill_tools(&installed_skill));
-            let installed_skill =
-                apply_skill_install_activation(installed_skill, &installed_skills)?;
+            let installed_skill = apply_skill_install_activation(installed_skill)?;
             persist_skill_timestamps(&installed_skill);
             installed_skills.retain(|skill| skill.name != installed_skill.name);
             installed_skills.insert(0, installed_skill.clone());
@@ -11241,6 +11190,55 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn install_activation_isolates_unrelated_codex_directory_conflicts() {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let temp_dir = temp_test_dir("install-unrelated-conflict");
+        let home = temp_dir.join("home");
+        let source = temp_dir.join("source");
+        let codex = home.join(".codex/skills");
+        fs::create_dir_all(&codex).unwrap();
+        for name in ["existing", "first", "second"] {
+            fs::create_dir_all(source.join(name)).unwrap();
+            fs::write(source.join(name).join("SKILL.md"), format!("# {name}")).unwrap();
+        }
+        let original_home = env::var_os("HOME");
+        let original_path = prepend_fake_executable_to_path(&temp_dir, "codex");
+        unsafe {
+            env::set_var("HOME", &home);
+        }
+        install_selected_local_skill_dirs(&source, &source, &["existing".into()]).unwrap();
+        let conflict = codex.join("existing");
+        fs::rename(&conflict, temp_dir.join("original-link")).unwrap();
+        fs::create_dir(&conflict).unwrap();
+        fs::write(conflict.join("SKILL.md"), "independent").unwrap();
+        let result =
+            install_selected_local_skill_dirs(&source, &source, &["first".into(), "second".into()]);
+        restore_env_var("HOME", original_home);
+        restore_env_var("PATH", original_path);
+
+        let installed = result.unwrap();
+        assert_eq!(installed.len(), 2);
+        assert_eq!(
+            fs::read_to_string(conflict.join("SKILL.md")).unwrap(),
+            "independent"
+        );
+        for skill in installed {
+            assert_eq!(
+                fs::read_link(codex.join(&skill.name)).unwrap(),
+                PathBuf::from(skill.local_path)
+            );
+            assert!(skill
+                .tools
+                .iter()
+                .any(|tool| tool.name == "Codex" && tool.status_label == "已启用"));
+        }
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn local_install_replaces_existing_external_symlink_on_default_activation() {
         let _guard = TEST_ENV_LOCK
             .lock()
@@ -11651,9 +11649,8 @@ mod tests {
             instance: Default::default(),
             tools: vec![],
         };
-        let installed =
-            apply_skill_install_activation(normalize_skill_tools(&installed_skill), &[])
-                .expect("apply default activation");
+        let installed = apply_skill_install_activation(normalize_skill_tools(&installed_skill))
+            .expect("apply default activation");
 
         restore_env_var("HOME", original_home);
         restore_env_var("PATH", original_path);

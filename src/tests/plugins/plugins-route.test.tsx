@@ -79,6 +79,24 @@ test("places the most recently installed plugin first even when disabled", async
     .toEqual(["展开 ecc", "展开 Repo Scout"]);
 });
 
+test("keeps the cached plugin order when startup sync changes an installation timestamp", async () => {
+  vi.spyOn(skillClient, "shouldUseFixtureData").mockReturnValue(false);
+  const cached = [{ ...pluginFixtures[0], installedAt: "1778403800000" }, pluginFixtures[1]];
+  (window as Window & { __SKILLM_PLUGINS__?: PluginSummary[] }).__SKILLM_PLUGINS__ = cached;
+  let finishScan!: (plugins: PluginSummary[]) => void;
+  const scan = new Promise<PluginSummary[]>((resolve) => {
+    finishScan = resolve;
+  });
+  vi.spyOn(skillClient, "fetchStartupInstalledPlugins").mockReturnValueOnce(scan);
+  renderWithI18n(<PluginsRoute />);
+
+  const firstPlugin = () => screen.getAllByRole("button", { name: /^展开 / })[0];
+  await screen.findByText("Repo Scout");
+  expect(firstPlugin()).toHaveAccessibleName("展开 Repo Scout");
+  await act(async () => finishScan(pluginFixtures));
+  expect(firstPlugin()).toHaveAccessibleName("展开 Repo Scout");
+});
+
 test("hydrates plugins from runtime cache before the refresh request resolves", async () => {
   const fixtureSpy = vi.spyOn(skillClient, "shouldUseFixtureData").mockReturnValue(false);
   const cachedPlugins: PluginSummary[] = [

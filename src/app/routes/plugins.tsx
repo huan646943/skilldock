@@ -2344,12 +2344,15 @@ export function PluginsRoute(props: PluginsRouteProps = {}) {
   }, [deleteConfirmingPluginId]);
 
   const normalizedQuery = query.trim().toLowerCase();
-  const statusSortedScopedPlugins = (activeHost === "all"
+  const sortedScopedPlugins = (activeHost === "all"
     ? buildAllTabPlugins(plugins)
     : plugins.filter((plugin) => plugin.hostTool === activeHost))
-    .sort(comparePlugins);
+    .sort((left, right) => {
+      const installedDiff = parseSkillTimestamp(right.installedAt) - parseSkillTimestamp(left.installedAt);
+      return installedDiff || comparePlugins(left, right);
+    });
   const pluginIdCounts = new Map<string, number>();
-  for (const plugin of statusSortedScopedPlugins) {
+  for (const plugin of sortedScopedPlugins) {
     pluginIdCounts.set(plugin.id, (pluginIdCounts.get(plugin.id) ?? 0) + 1);
   }
   const duplicatePluginIds = new Set(
@@ -2358,10 +2361,11 @@ export function PluginsRoute(props: PluginsRouteProps = {}) {
       .map(([pluginId]) => pluginId),
   );
   const scopedPlugins = useStableListOrder(
-    statusSortedScopedPlugins,
+    sortedScopedPlugins,
     (plugin) => getPluginListOrderKey(plugin, activeHost, duplicatePluginIds),
     `${activeHost}:${pluginOrderRevision}`,
-  ).sort((left, right) => parseSkillTimestamp(right.installedAt) - parseSkillTimestamp(left.installedAt));
+    true,
+  );
   const filterCounts: Record<PluginFilter, number> = {
     all: scopedPlugins.length,
     enabled: scopedPlugins.filter((plugin) => plugin.enabledState === "enabled").length,
