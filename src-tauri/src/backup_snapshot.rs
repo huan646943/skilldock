@@ -1,8 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,19 @@ const SNAPSHOT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 const SKILL_FILESYSTEM_SCHEMA_VERSION: u32 = 1;
 const MAX_SKILL_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_SKILL_FILESYSTEM_BYTES: u64 = 500 * 1024 * 1024;
+const MAX_LOCAL_GIT_SNAPSHOT_COMMITS: usize = 50;
+const EXCLUDED_GIT_EPHEMERAL_DIR_NAMES: [&str; 2] = ["logs", "hooks"];
+const EXCLUDED_GIT_EPHEMERAL_FILE_NAMES: [&str; 4] =
+    ["FETCH_HEAD", "ORIG_HEAD", "COMMIT_EDITMSG", "AUTO_MERGE"];
+const GIT_IN_PROGRESS_MARKERS: [&str; 7] = [
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+];
 
 pub type SnapshotProgressCallback<'a> = dyn Fn(usize, usize) + 'a;
 const EXCLUDED_DIRECTORY_NAMES: [&str; 5] = [".git", "node_modules", "target", ".cache", "tmp"];
@@ -275,23 +290,600 @@ struct GitSnapshotMetadata {
 }
 
 fn run_git(path: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_with_stdin(path, args, None, false)
+}
+
+fn run_git_with_stdin(
+    path: &Path,
+    args: &[&str],
+    stdin_payload: Option<&str>,
+    no_lazy_fetch: bool,
+) -> Result<String, String> {
+    let owned_args = args.iter().map(OsString::from).collect::<Vec<_>>();
+    run_git_os_args_with_stdin(path, &owned_args, stdin_payload, no_lazy_fetch)
+}
+
+fn run_git_os_args_with_stdin(
+    path: &Path,
+    args: &[OsString],
+    stdin_payload: Option<&str>,
+    no_lazy_fetch: bool,
+) -> Result<String, String> {
     let mut command = Command::new("git");
     crate::library::configure_hidden_subprocess(&mut command);
-    let output = command
+    command
         .current_dir(path)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if no_lazy_fetch {
+        command.env("GIT_NO_LAZY_FETCH", "1");
+    }
+    if stdin_payload.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    let mut child = command
+        .spawn()
         .map_err(|error| format!("启动 Git 失败 {}: {error}", path.display()))?;
+    let writer = if let Some(payload) = stdin_payload {
+        let bytes = payload.as_bytes().to_vec();
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("打开 Git 标准输入失败 {}", path.display()))?;
+        Some(thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        }))
+    } else {
+        None
+    };
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("等待 Git 失败 {}: {error}", path.display()))?;
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
     }
     let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Err(if message.is_empty() {
-        format!("读取 Git 元数据失败 {}: {}", path.display(), args.join(" "))
+        let joined = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("读取 Git 元数据失败 {}: {}", path.display(), joined)
     } else {
         message
     })
+}
+
+fn is_hex_sha(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_zero_sha(value: &str) -> bool {
+    value.bytes().all(|byte| byte == b'0')
+}
+
+fn clear_readonly_recursive(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        let _ = fs::set_permissions(path, permissions);
+    }
+    if metadata.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.filter_map(Result::ok) {
+                clear_readonly_recursive(&entry.path());
+            }
+        }
+    }
+}
+
+fn add_directory_bytes(path: &Path, total_bytes: &mut u64) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("读取 Skill 文件系统失败 {}: {error}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        let entries = fs::read_dir(path)
+            .map_err(|error| format!("读取 Skill 文件系统目录失败 {}: {error}", path.display()))?;
+        for entry in entries.filter_map(Result::ok) {
+            add_directory_bytes(&entry.path(), total_bytes)?;
+        }
+        return Ok(());
+    }
+    if metadata.is_file() {
+        *total_bytes = total_bytes.saturating_add(metadata.len());
+        if *total_bytes > MAX_SKILL_FILESYSTEM_BYTES {
+            return Err("Skill 文件系统超过 500 MB 备份上限".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn copy_optional_file(source: &Path, target: &Path) -> Result<(), String> {
+    if !source.is_file() {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("创建 Skill 文件系统快照目录失败: {error}"))?;
+    }
+    fs::copy(source, target)
+        .map(|_| ())
+        .map_err(|error| format!("复制 Git 快照元数据失败 {}: {error}", source.display()))
+}
+
+fn write_sanitized_git_config(source: &Path, target: &Path) -> Result<(), String> {
+    if !source.is_file() {
+        return Ok(());
+    }
+    let contents = fs::read_to_string(source)
+        .map_err(|error| format!("读取 Git 配置失败 {}: {error}", source.display()))?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("创建 Skill 文件系统快照目录失败: {error}"))?;
+    }
+    fs::write(target, sanitize_git_config(&contents))
+        .map_err(|error| format!("写入脱敏 Git 配置失败 {}: {error}", target.display()))
+}
+
+fn collect_raw_diff_blobs(output: &str, objects: &mut BTreeSet<String>) {
+    for line in output.lines() {
+        let Some(rest) = line.strip_prefix(':') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let (Some(old_mode), Some(new_mode), Some(old_sha), Some(new_sha)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if old_mode != "160000" && !is_zero_sha(old_sha) && is_hex_sha(old_sha) {
+            objects.insert(old_sha.to_string());
+        }
+        if new_mode != "160000" && !is_zero_sha(new_sha) && is_hex_sha(new_sha) {
+            objects.insert(new_sha.to_string());
+        }
+    }
+}
+
+fn try_compact_git_directory(
+    repo_root: &Path,
+    source_git: &Path,
+    target_git: &Path,
+) -> Result<bool, String> {
+    if GIT_IN_PROGRESS_MARKERS
+        .iter()
+        .any(|marker| source_git.join(marker).exists())
+    {
+        return Ok(false);
+    }
+    let Ok(head_sha) = run_git_with_stdin(
+        repo_root,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        None,
+        true,
+    ) else {
+        return Ok(false);
+    };
+    if !is_hex_sha(&head_sha) {
+        return Ok(false);
+    }
+
+    let is_promisor = run_git_with_stdin(
+        repo_root,
+        &["config", "--get-regexp", r"^remote\..*\.promisor$"],
+        None,
+        true,
+    )
+    .ok()
+    .is_some_and(|output| {
+        output.lines().any(|line| {
+            line.split_whitespace()
+                .last()
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        })
+    });
+
+    let head_symbolic =
+        run_git_with_stdin(repo_root, &["symbolic-ref", "--quiet", "HEAD"], None, true)
+            .ok()
+            .filter(|value| !value.is_empty());
+
+    let upstream_ref = head_symbolic
+        .as_deref()
+        .and_then(|_| {
+            let ref_name = run_git_with_stdin(
+                repo_root,
+                &["rev-parse", "--verify", "--symbolic-full-name", "@{u}"],
+                None,
+                true,
+            )
+            .ok()
+            .filter(|value| !value.is_empty())?;
+            let sha = run_git_with_stdin(
+                repo_root,
+                &["rev-parse", "--verify", "--quiet", &ref_name],
+                None,
+                true,
+            )
+            .ok()
+            .filter(|value| is_hex_sha(value))?;
+            Some((ref_name, sha))
+        })
+        .or_else(|| {
+            let branch = head_symbolic.as_deref()?.strip_prefix("refs/heads/")?;
+            let ref_name = format!("refs/remotes/origin/{branch}");
+            let sha = run_git_with_stdin(
+                repo_root,
+                &["rev-parse", "--verify", "--quiet", &ref_name],
+                None,
+                true,
+            )
+            .ok()
+            .filter(|value| is_hex_sha(value))?;
+            Some((ref_name, sha))
+        })
+        .or_else(|| {
+            let ref_name = run_git_with_stdin(
+                repo_root,
+                &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+                None,
+                true,
+            )
+            .ok()
+            .filter(|value| !value.is_empty())?;
+            let sha = run_git_with_stdin(
+                repo_root,
+                &["rev-parse", "--verify", "--quiet", &ref_name],
+                None,
+                true,
+            )
+            .ok()
+            .filter(|value| is_hex_sha(value))?;
+            Some((ref_name, sha))
+        });
+
+    let mut preserved_refs = Vec::new();
+    if let Some(ref_name) = &head_symbolic {
+        preserved_refs.push((ref_name.clone(), head_sha.clone()));
+    }
+    let max_commits = MAX_LOCAL_GIT_SNAPSHOT_COMMITS.to_string();
+    let mut commits_to_keep = Vec::new();
+    let base_for_upstream = upstream_ref.as_ref().and_then(|(up_ref, up_sha)| {
+        let base_sha =
+            run_git_with_stdin(repo_root, &["merge-base", &head_sha, up_sha], None, true)
+                .ok()
+                .filter(|value| is_hex_sha(value))?;
+        Some((up_ref.clone(), base_sha))
+    });
+    if let Some((up_ref, base_sha)) = base_for_upstream {
+        let range = format!("{base_sha}..{head_sha}");
+        if let Ok(output) = run_git_with_stdin(
+            repo_root,
+            &["rev-list", "--max-count", &max_commits, &range],
+            None,
+            true,
+        ) {
+            for commit in output.lines().map(str::trim).filter(|c| is_hex_sha(c)) {
+                if !commits_to_keep.iter().any(|existing| existing == commit) {
+                    commits_to_keep.push(commit.to_string());
+                }
+            }
+        }
+        if !commits_to_keep.iter().any(|existing| existing == &base_sha) {
+            commits_to_keep.push(base_sha.clone());
+        }
+        if !commits_to_keep.iter().any(|existing| existing == &head_sha) {
+            commits_to_keep.insert(0, head_sha.clone());
+        }
+        preserved_refs.push((up_ref, base_sha));
+    } else {
+        let output = run_git_with_stdin(
+            repo_root,
+            &["rev-list", "--max-count", &max_commits, &head_sha],
+            None,
+            true,
+        )?;
+        for commit in output.lines().map(str::trim).filter(|c| is_hex_sha(c)) {
+            if !commits_to_keep.iter().any(|existing| existing == commit) {
+                commits_to_keep.push(commit.to_string());
+            }
+        }
+        if !commits_to_keep.iter().any(|existing| existing == &head_sha) {
+            commits_to_keep.insert(0, head_sha.clone());
+        }
+    }
+
+    let kept_set = commits_to_keep
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    let existing_shallow = fs::read_to_string(source_git.join("shallow"))
+        .ok()
+        .map(|contents| {
+            contents
+                .lines()
+                .map(str::trim)
+                .filter(|line| is_hex_sha(line))
+                .map(str::to_string)
+                .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let commits_stdin = format!("{}\n", commits_to_keep.join("\n"));
+    let parents_output = run_git_with_stdin(
+        repo_root,
+        &["rev-list", "--no-walk", "--parents", "--stdin"],
+        Some(&commits_stdin),
+        true,
+    )?;
+    let mut shallow_commits = BTreeSet::new();
+    for line in parents_output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(commit) = parts.next() else {
+            continue;
+        };
+        if !is_hex_sha(commit) {
+            continue;
+        }
+        let has_omitted_parent = parts.any(|parent| !kept_set.contains(parent));
+        if existing_shallow.contains(commit) || has_omitted_parent {
+            shallow_commits.insert(commit.to_string());
+        }
+    }
+
+    let mut objects = BTreeSet::new();
+    for commit in &commits_to_keep {
+        objects.insert(commit.clone());
+    }
+    let mut rev_list_args = vec!["rev-list", "--objects", "--missing=allow-any", "--no-walk"];
+    if is_promisor {
+        rev_list_args.push("--filter=blob:none");
+    }
+    rev_list_args.push("--stdin");
+    let object_output = run_git_with_stdin(repo_root, &rev_list_args, Some(&commits_stdin), true)?;
+    for line in object_output.lines() {
+        if let Some(sha) = line.split_whitespace().next() {
+            if is_hex_sha(sha) {
+                objects.insert(sha.to_string());
+            }
+        }
+    }
+
+    if is_promisor {
+        if let Ok(index_output) =
+            run_git_with_stdin(repo_root, &["ls-files", "--stage", "-v"], None, true)
+        {
+            for line in index_output.lines() {
+                let Some((meta, _)) = line.split_once('\t') else {
+                    continue;
+                };
+                let mut fields = meta.split_whitespace();
+                let (Some(flag), Some(mode), Some(sha)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                if !flag.eq_ignore_ascii_case("s") && mode != "160000" && is_hex_sha(sha) {
+                    objects.insert(sha.to_string());
+                }
+            }
+        }
+    } else if let Ok(index_output) =
+        run_git_with_stdin(repo_root, &["ls-files", "--stage"], None, true)
+    {
+        for line in index_output.lines() {
+            let Some((meta, _)) = line.split_once('\t') else {
+                continue;
+            };
+            let mut fields = meta.split_whitespace();
+            let (Some(mode), Some(sha)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if mode != "160000" && is_hex_sha(sha) {
+                objects.insert(sha.to_string());
+            }
+        }
+    }
+
+    if let Ok(diff_output) = run_git_with_stdin(
+        repo_root,
+        &["diff-index", "--cached", "--raw", &head_sha],
+        None,
+        true,
+    ) {
+        collect_raw_diff_blobs(&diff_output, &mut objects);
+    }
+
+    if is_promisor && commits_to_keep.len() > 1 {
+        for commit in &commits_to_keep {
+            if let Ok(diff_output) = run_git_with_stdin(
+                repo_root,
+                &[
+                    "diff-tree",
+                    "-r",
+                    "--no-commit-id",
+                    "--raw",
+                    "--root",
+                    commit,
+                ],
+                None,
+                true,
+            ) {
+                collect_raw_diff_blobs(&diff_output, &mut objects);
+            }
+        }
+    }
+
+    if objects.is_empty() {
+        return Ok(false);
+    }
+    let check_stdin = format!(
+        "{}\n",
+        objects
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let check_output = run_git_with_stdin(
+        repo_root,
+        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        Some(&check_stdin),
+        true,
+    )?;
+    let present_objects = check_output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let sha = parts.next()?;
+            let object_type = parts.next()?;
+            (object_type != "missing" && is_hex_sha(sha)).then(|| sha.to_string())
+        })
+        .collect::<Vec<_>>();
+    if present_objects.is_empty() {
+        return Ok(false);
+    }
+
+    let pack_dir = target_git.join("objects").join("pack");
+    fs::create_dir_all(&pack_dir)
+        .map_err(|error| format!("创建 Skill Git 快照包目录失败: {error}"))?;
+    fs::create_dir_all(target_git.join("refs").join("heads"))
+        .map_err(|error| format!("创建 Skill Git 快照引用目录失败: {error}"))?;
+    fs::create_dir_all(target_git.join("info"))
+        .map_err(|error| format!("创建 Skill Git 快照信息目录失败: {error}"))?;
+
+    let pack_prefix = pack_dir.join("pack").into_os_string();
+    let pack_args = vec![
+        OsString::from("-c"),
+        OsString::from("pack.threads=1"),
+        OsString::from("pack-objects"),
+        OsString::from("--quiet"),
+        pack_prefix,
+    ];
+    let pack_stdin = format!("{}\n", present_objects.join("\n"));
+    let pack_hash = run_git_os_args_with_stdin(repo_root, &pack_args, Some(&pack_stdin), true)?;
+    clear_readonly_recursive(&pack_dir);
+    if is_promisor && !pack_hash.is_empty() {
+        fs::write(pack_dir.join(format!("pack-{pack_hash}.promisor")), b"")
+            .map_err(|error| format!("写入 Skill Git promisor 标记失败: {error}"))?;
+    }
+
+    copy_optional_file(&source_git.join("HEAD"), &target_git.join("HEAD"))?;
+    write_sanitized_git_config(&source_git.join("config"), &target_git.join("config"))?;
+    write_sanitized_git_config(
+        &source_git.join("config.worktree"),
+        &target_git.join("config.worktree"),
+    )?;
+    copy_optional_file(&source_git.join("index"), &target_git.join("index"))?;
+    copy_optional_file(
+        &source_git.join("info").join("sparse-checkout"),
+        &target_git.join("info").join("sparse-checkout"),
+    )?;
+    copy_optional_file(
+        &source_git.join("info").join("exclude"),
+        &target_git.join("info").join("exclude"),
+    )?;
+    if !shallow_commits.is_empty() {
+        let mut payload = shallow_commits
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        payload.push('\n');
+        fs::write(target_git.join("shallow"), payload)
+            .map_err(|error| format!("写入 Skill Git shallow 文件失败: {error}"))?;
+    }
+    for (ref_name, sha) in &preserved_refs {
+        let ref_relative = Path::new(ref_name);
+        validate_relative_path(ref_relative)?;
+        let ref_target = target_git.join(ref_relative);
+        if let Some(parent) = ref_target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("创建 Skill Git 引用目录失败: {error}"))?;
+        }
+        fs::write(&ref_target, format!("{sha}\n")).map_err(|error| {
+            format!("写入 Skill Git 引用失败 {}: {error}", ref_target.display())
+        })?;
+    }
+    let origin_head_source = source_git
+        .join("refs")
+        .join("remotes")
+        .join("origin")
+        .join("HEAD");
+    if origin_head_source.is_file() {
+        if let Ok(contents) = fs::read_to_string(&origin_head_source) {
+            let trimmed = contents.trim();
+            if let Some(target_ref) = trimmed.strip_prefix("ref: ") {
+                if preserved_refs
+                    .iter()
+                    .any(|(ref_name, _)| ref_name == target_ref.trim())
+                {
+                    copy_optional_file(
+                        &origin_head_source,
+                        &target_git
+                            .join("refs")
+                            .join("remotes")
+                            .join("origin")
+                            .join("HEAD"),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn snapshot_git_directory(
+    source_root: &Path,
+    repo_root: &Path,
+    source_git: &Path,
+    target_git: &Path,
+    relative_path: &Path,
+    total_bytes: &mut u64,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    match try_compact_git_directory(repo_root, source_git, target_git) {
+        Ok(true) => {
+            add_directory_bytes(target_git, total_bytes)?;
+            return Ok(());
+        }
+        Ok(false) => {}
+        Err(error) => {
+            warnings.push(format!(
+                "精简 Git 快照失败，已回退为完整副本 {}: {error}",
+                relative_path.display()
+            ));
+        }
+    }
+    if target_git.exists() {
+        clear_readonly_recursive(target_git);
+        let _ = fs::remove_dir_all(target_git);
+    }
+    copy_skill_filesystem_entry(
+        source_root,
+        source_git,
+        target_git,
+        relative_path,
+        true,
+        total_bytes,
+        warnings,
+    )
 }
 
 fn sanitize_repository_url(value: &str) -> String {
@@ -450,6 +1042,7 @@ fn copy_skill_filesystem_entry(
         if !inside_git && should_exclude(relative_path, true) {
             return Ok(());
         }
+        let is_git_root = source.file_name().and_then(|name| name.to_str()) == Some(".git");
         fs::create_dir_all(target)
             .map_err(|error| format!("创建 Skill 文件系统快照目录失败: {error}"))?;
         let mut entries = fs::read_dir(source)
@@ -468,24 +1061,42 @@ fn copy_skill_filesystem_entry(
             }
             let child_source = entry.path();
             let child_relative = relative_path.join(&name);
-            let child_inside_git = inside_git || name_text == ".git";
-            let child_target = if name_text == ".git" {
+            if inside_git && is_git_root {
+                let child_is_dir = fs::symlink_metadata(&child_source)
+                    .map(|meta| meta.is_dir())
+                    .unwrap_or(false);
+                if (child_is_dir && EXCLUDED_GIT_EPHEMERAL_DIR_NAMES.contains(&name_text.as_ref()))
+                    || (!child_is_dir
+                        && EXCLUDED_GIT_EPHEMERAL_FILE_NAMES.contains(&name_text.as_ref()))
+                {
+                    continue;
+                }
+            }
+            if !inside_git && name_text == ".git" {
                 if !child_source.is_dir() {
                     return Err(format!(
                         "暂不支持 Git worktree 形式的 .git 文件: {}",
                         child_relative.display()
                     ));
                 }
-                target.join(ENCODED_GIT_DIRECTORY_NAME)
-            } else {
-                target.join(&name)
-            };
+                snapshot_git_directory(
+                    source_root,
+                    source,
+                    &child_source,
+                    &target.join(ENCODED_GIT_DIRECTORY_NAME),
+                    &child_relative,
+                    total_bytes,
+                    warnings,
+                )?;
+                continue;
+            }
+            let child_target = target.join(&name);
             copy_skill_filesystem_entry(
                 source_root,
                 &child_source,
                 &child_target,
                 &child_relative,
-                child_inside_git,
+                inside_git,
                 total_bytes,
                 warnings,
             )?;
@@ -548,21 +1159,33 @@ fn write_skill_filesystem_snapshot(
                 ));
             }
             let child_source = entry.path();
-            let child_inside_git = name_text == ".git";
-            let child_target = if child_inside_git {
-                target.join(ENCODED_GIT_DIRECTORY_NAME)
+            if name_text == ".git" && child_source.is_dir() {
+                snapshot_git_directory(
+                    managed_root,
+                    managed_root,
+                    &child_source,
+                    &target.join(ENCODED_GIT_DIRECTORY_NAME),
+                    Path::new(&name),
+                    &mut total_bytes,
+                    warnings,
+                )?;
             } else {
-                target.join(&name)
-            };
-            copy_skill_filesystem_entry(
-                managed_root,
-                &child_source,
-                &child_target,
-                Path::new(&name),
-                child_inside_git,
-                &mut total_bytes,
-                warnings,
-            )?;
+                let child_inside_git = name_text == ".git";
+                let child_target = if child_inside_git {
+                    target.join(ENCODED_GIT_DIRECTORY_NAME)
+                } else {
+                    target.join(&name)
+                };
+                copy_skill_filesystem_entry(
+                    managed_root,
+                    &child_source,
+                    &child_target,
+                    Path::new(&name),
+                    child_inside_git,
+                    &mut total_bytes,
+                    warnings,
+                )?;
+            }
             if let Some(report) = progress {
                 report(index + 1, entry_count);
             }
@@ -2321,6 +2944,310 @@ mod tests {
             assert_eq!(
                 run_git(&skill_path, &["remote", "get-url", "origin"]),
                 "https://github.com/example/round-trip.git"
+            );
+        });
+    }
+
+    fn run_git_no_lazy_fetch(repo: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(repo)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(args)
+            .output()
+            .expect("run offline git");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn directory_size_bytes(path: &Path) -> u64 {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return 0;
+        };
+        if metadata.file_type().is_symlink() {
+            return 0;
+        }
+        if metadata.is_file() {
+            return metadata.len();
+        }
+        fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| directory_size_bytes(&entry.path()))
+            .sum()
+    }
+
+    fn incompressible_bytes(len: usize, mut seed: u64) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(len);
+        for _ in 0..len {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            bytes.push((seed & 0xFF) as u8);
+        }
+        bytes
+    }
+
+    #[test]
+    fn filesystem_snapshot_compacts_promisor_sparse_git_repo_and_restores_offline() {
+        with_temp_home(|home| {
+            let remote = home.join("remote.git");
+            let seed = home.join("seed");
+            let skill_repo = home.join(".skilldock/skills/sparse-demo");
+            let skill_subdir = skill_repo.join("skills/sparse-demo");
+            fs::create_dir_all(&remote).expect("create bare remote");
+            run_git(&remote, &["init", "--bare", "-b", "main"]);
+            run_git(&remote, &["config", "uploadpack.allowFilter", "true"]);
+            run_git(
+                &remote,
+                &["config", "uploadpack.allowAnySHA1InWant", "true"],
+            );
+
+            fs::create_dir_all(seed.join("skills/sparse-demo")).expect("create seed skill");
+            fs::create_dir_all(seed.join("outside")).expect("create outside dir");
+            run_git(&seed, &["init", "-b", "main"]);
+            run_git(&seed, &["config", "user.name", "SkillDock Test"]);
+            run_git(
+                &seed,
+                &["config", "user.email", "skilldock@example.invalid"],
+            );
+            fs::write(seed.join("skills/sparse-demo/SKILL.md"), "# V1").expect("write v1 skill");
+            fs::write(
+                seed.join("skills/sparse-demo/old-asset.bin"),
+                incompressible_bytes(320 * 1024, 0x1234_5678_9ABC_DEF0),
+            )
+            .expect("write old asset");
+            fs::write(
+                seed.join("outside/big.bin"),
+                incompressible_bytes(320 * 1024, 0x0FED_CBA9_8765_4321),
+            )
+            .expect("write outside big file");
+            run_git(&seed, &["add", "--all"]);
+            run_git(&seed, &["commit", "-m", "initial with large blobs"]);
+
+            fs::remove_file(seed.join("skills/sparse-demo/old-asset.bin"))
+                .expect("remove old asset");
+            fs::write(seed.join("skills/sparse-demo/SKILL.md"), "# V2").expect("write v2 skill");
+            run_git(&seed, &["add", "--all"]);
+            run_git(&seed, &["commit", "-m", "drop old asset"]);
+            let remote_url = url::Url::from_file_path(&remote)
+                .expect("build remote file url")
+                .to_string();
+            run_git(&seed, &["remote", "add", "origin", &remote_url]);
+            run_git(&seed, &["push", "origin", "main"]);
+
+            let clone_output = Command::new("git")
+                .args([
+                    "clone",
+                    "--filter=blob:none",
+                    "--sparse",
+                    "--no-checkout",
+                    &remote_url,
+                    skill_repo.to_string_lossy().as_ref(),
+                ])
+                .output()
+                .expect("partial clone");
+            assert!(
+                clone_output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&clone_output.stderr)
+            );
+            run_git(&skill_repo, &["sparse-checkout", "init", "--no-cone"]);
+            run_git(
+                &skill_repo,
+                &[
+                    "sparse-checkout",
+                    "set",
+                    "--no-cone",
+                    "skills/sparse-demo",
+                    "skills/sparse-demo/**",
+                ],
+            );
+            run_git(&skill_repo, &["checkout", "--quiet"]);
+            // Materialize the historical blob into the local pack cache to mirror real bloat.
+            let _ = Command::new("git")
+                .current_dir(&skill_repo)
+                .args(["show", "HEAD~1:skills/sparse-demo/old-asset.bin"])
+                .output()
+                .expect("fetch historical blob");
+            fs::write(skill_repo.join(".git/FETCH_HEAD"), "stale").expect("write FETCH_HEAD");
+            fs::write(skill_repo.join(".git/ORIG_HEAD"), "stale").expect("write ORIG_HEAD");
+            fs::create_dir_all(skill_repo.join(".git/hooks")).expect("create hooks");
+            fs::write(
+                skill_repo.join(".git/hooks/pre-commit.sample"),
+                "#!/bin/sh\n",
+            )
+            .expect("write hook");
+
+            fs::write(skill_subdir.join("staged.txt"), "staged").expect("write staged file");
+            run_git(&skill_repo, &["add", "skills/sparse-demo/staged.txt"]);
+            fs::write(skill_subdir.join("SKILL.md"), "# Unstaged").expect("write unstaged");
+            fs::write(skill_subdir.join("untracked.txt"), "untracked").expect("write untracked");
+
+            let expected_head = run_git(&skill_repo, &["rev-parse", "HEAD"]);
+            let expected_branch = run_git(&skill_repo, &["branch", "--show-current"]);
+            let expected_status = run_git(&skill_repo, &["status", "--porcelain=v1"]);
+            let expected_diff_cached = run_git(&skill_repo, &["diff", "--cached"]);
+            let original_git_size = directory_size_bytes(&skill_repo.join(".git"));
+            assert!(original_git_size > 300 * 1024);
+
+            let mut skill = test_skill(&skill_subdir);
+            skill.source_type = "github".into();
+            skill.source_url = "https://github.com/example/sparse-demo".into();
+            skill.branch = expected_branch.clone();
+            skill.git_linked = true;
+            skill.instance.backup_id = "sparse-demo-id".into();
+            skill.instance.update_driver = "git".into();
+            save_installed_skills(&[skill]).expect("save sparse git skill");
+
+            let repo = home.join(".skilldock/backup/repo");
+            write_current_library_snapshot(&repo).expect("write compacted snapshot");
+
+            let snapshot_git = repo
+                .join(SKILL_FILESYSTEM_DIRECTORY_NAME)
+                .join("sparse-demo")
+                .join(ENCODED_GIT_DIRECTORY_NAME);
+            assert!(!snapshot_git.join("logs").exists());
+            assert!(!snapshot_git.join("hooks").exists());
+            assert!(!snapshot_git.join("FETCH_HEAD").exists());
+            assert!(!snapshot_git.join("ORIG_HEAD").exists());
+            assert!(fs::read_to_string(snapshot_git.join("shallow"))
+                .expect("read shallow")
+                .contains(&expected_head));
+
+            let pack_entries = fs::read_dir(snapshot_git.join("objects/pack"))
+                .expect("read pack dir")
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>();
+            let count_ext = |ext: &str| {
+                pack_entries
+                    .iter()
+                    .filter(|entry| entry.path().extension().and_then(|v| v.to_str()) == Some(ext))
+                    .count()
+            };
+            assert_eq!(count_ext("pack"), 1);
+            assert_eq!(count_ext("idx"), 1);
+            assert_eq!(count_ext("promisor"), 1);
+            for entry in &pack_entries {
+                assert!(!entry
+                    .metadata()
+                    .expect("pack metadata")
+                    .permissions()
+                    .readonly());
+            }
+
+            let compact_git_size = directory_size_bytes(&snapshot_git);
+            assert!(
+                compact_git_size < 100 * 1024,
+                "expected compacted .skilldock-git < 100 KiB, got {compact_git_size} bytes (original {original_git_size} bytes)"
+            );
+
+            // Prove restore works 100% offline with the remote completely deleted.
+            fs::remove_dir_all(home.join(".skilldock/skills")).expect("remove local skills");
+            fs::remove_dir_all(&remote).expect("remove remote repo");
+            save_installed_skills(&[]).expect("clear skill state");
+
+            apply_library_snapshot_replace(&repo).expect("restore compacted snapshot");
+            assert_eq!(
+                run_git_no_lazy_fetch(&skill_repo, &["rev-parse", "HEAD"]),
+                expected_head
+            );
+            assert_eq!(
+                run_git_no_lazy_fetch(&skill_repo, &["branch", "--show-current"]),
+                expected_branch
+            );
+            assert_eq!(
+                run_git_no_lazy_fetch(&skill_repo, &["status", "--porcelain=v1"]),
+                expected_status
+            );
+            assert_eq!(
+                run_git_no_lazy_fetch(&skill_repo, &["diff", "--cached"]),
+                expected_diff_cached
+            );
+            assert_eq!(
+                run_git_no_lazy_fetch(
+                    &skill_repo,
+                    &["fsck", "--connectivity-only", "--no-dangling"],
+                ),
+                ""
+            );
+        });
+    }
+
+    #[test]
+    fn filesystem_snapshot_preserves_unpushed_local_commits() {
+        with_temp_home(|home| {
+            let remote = home.join("remote.git");
+            let seed = home.join("seed");
+            let skill_repo = home.join(".skilldock/skills/local-commits");
+            fs::create_dir_all(&remote).expect("create bare remote");
+            run_git(&remote, &["init", "--bare", "-b", "main"]);
+            fs::create_dir_all(&seed).expect("create seed");
+            run_git(&seed, &["init", "-b", "main"]);
+            run_git(&seed, &["config", "user.name", "SkillDock Test"]);
+            run_git(
+                &seed,
+                &["config", "user.email", "skilldock@example.invalid"],
+            );
+            fs::write(seed.join("SKILL.md"), "# Base").expect("write base");
+            run_git(&seed, &["add", "SKILL.md"]);
+            run_git(&seed, &["commit", "-m", "base"]);
+            let remote_url = remote.to_string_lossy().to_string();
+            run_git(&seed, &["remote", "add", "origin", &remote_url]);
+            run_git(&seed, &["push", "origin", "main"]);
+
+            let clone_output = Command::new("git")
+                .args(["clone", &remote_url, skill_repo.to_string_lossy().as_ref()])
+                .output()
+                .expect("clone repo");
+            assert!(clone_output.status.success());
+            run_git(&skill_repo, &["config", "user.name", "SkillDock Test"]);
+            run_git(
+                &skill_repo,
+                &["config", "user.email", "skilldock@example.invalid"],
+            );
+            fs::write(skill_repo.join("local-1.txt"), "one").expect("write local 1");
+            run_git(&skill_repo, &["add", "local-1.txt"]);
+            run_git(&skill_repo, &["commit", "-m", "local 1"]);
+            fs::write(skill_repo.join("local-2.txt"), "two").expect("write local 2");
+            run_git(&skill_repo, &["add", "local-2.txt"]);
+            run_git(&skill_repo, &["commit", "-m", "local 2"]);
+            let expected_head = run_git(&skill_repo, &["rev-parse", "HEAD"]);
+
+            let mut skill = test_skill(&skill_repo);
+            skill.source_type = "github".into();
+            skill.source_url = "https://github.com/example/local-commits".into();
+            skill.branch = "main".into();
+            skill.git_linked = true;
+            skill.instance.backup_id = "local-commits-id".into();
+            skill.instance.update_driver = "git".into();
+            save_installed_skills(&[skill]).expect("save local commits skill");
+
+            let repo = home.join(".skilldock/backup/repo");
+            write_current_library_snapshot(&repo).expect("write snapshot");
+            fs::remove_dir_all(home.join(".skilldock/skills")).expect("remove local skills");
+            fs::remove_dir_all(&remote).expect("remove remote");
+            save_installed_skills(&[]).expect("clear skill state");
+
+            apply_library_snapshot_replace(&repo).expect("restore snapshot");
+            assert_eq!(
+                run_git_no_lazy_fetch(&skill_repo, &["rev-parse", "HEAD"]),
+                expected_head
+            );
+            assert_eq!(
+                run_git_no_lazy_fetch(&skill_repo, &["rev-list", "--count", "origin/main..HEAD"]),
+                "2"
+            );
+            assert_eq!(
+                run_git_no_lazy_fetch(
+                    &skill_repo,
+                    &["fsck", "--connectivity-only", "--no-dangling"],
+                ),
+                ""
             );
         });
     }

@@ -47,6 +47,11 @@ const NOTE_NODE_COMMIT_PREFIX: &str = "SkillDock annotate backup node";
 const DELETE_NODE_UPDATE_ATTEMPTS: usize = 3;
 const LAST_OPERATION_BACKUP: &str = "backup";
 const LAST_OPERATION_RESTORE: &str = "restore";
+const BACKUP_COMMIT_MESSAGE: &str = "SkillDock backup";
+const ERROR_SUMMARY_LARGE_FILE: &str =
+    "备份包含超过 GitHub 单文件大小限制的文件，请检查本地 Skill 目录中的大文件。";
+const ERROR_SUMMARY_TRANSPORT: &str =
+    "推送或同步到 GitHub 时连接超时/中断，请检查网络或代理设置后重试。";
 const ASKPASS_SCRIPT: &str = "#!/bin/sh\ncase \"$1\" in\n  *[Uu]sername*) printf '%s\\n' \"${SKILLDOCK_ASKPASS_USERNAME}\" ;;\n  *) printf '%s\\n' \"${SKILLDOCK_ASKPASS_PASSWORD}\" ;;\nesac\n";
 
 static BACKUP_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -246,7 +251,11 @@ fn status_from_settings(settings: GithubBackupSettings) -> BackupStatus {
         repository_url: settings.repository_url,
         last_sync_at: settings.last_sync_at,
         last_operation: settings.last_operation,
-        last_error: settings.last_error,
+        last_error: if settings.last_error.trim().is_empty() {
+            String::new()
+        } else {
+            format_backup_error_for_display(&settings.last_error)
+        },
         phase,
         syncing: BACKUP_SYNCING.load(Ordering::SeqCst),
         pending_conflicts: pending_conflict_count(),
@@ -294,6 +303,10 @@ fn pending_conflict_count() -> usize {
     let Ok(repo_path) = backup_repo_path() else {
         return 0;
     };
+    pending_conflict_count_in(&repo_path)
+}
+
+fn pending_conflict_count_in(repo_path: &Path) -> usize {
     let path = repo_path.join(".skilldock/conflicts.json");
     fs::read_to_string(path)
         .ok()
@@ -375,6 +388,83 @@ fn map_item_progress(completed: usize, total: usize, start: u8, end: u8) -> u8 {
     map_progress_percent(percent.min(100) as u8, start, end)
 }
 
+fn is_git_transfer_progress_line(line: &str) -> bool {
+    let normalized = line.trim().to_ascii_lowercase();
+    [
+        "enumerating objects:",
+        "counting objects:",
+        "delta compression using up to",
+        "compressing objects:",
+        "writing objects:",
+        "receiving objects:",
+        "resolving deltas:",
+        "updating files:",
+        "unpacking objects:",
+        "total ",
+        "post git-receive-pack",
+        "post git-upload-pack",
+    ]
+    .iter()
+    .any(|prefix| normalized.starts_with(prefix))
+}
+
+fn strip_git_progress_lines(stderr: &str) -> Vec<String> {
+    let mut lines = stderr
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !is_git_transfer_progress_line(line))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let has_error_or_fatal = lines.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("error:") || lower.contains("fatal:")
+    });
+    if has_error_or_fatal {
+        lines.retain(|line| !line.eq_ignore_ascii_case("everything up-to-date"));
+    }
+    let mut deduped: Vec<String> = Vec::new();
+    for line in lines {
+        if deduped.last().map(String::as_str) != Some(line.as_str()) {
+            deduped.push(line);
+        }
+    }
+    if deduped.len() > 8 {
+        deduped.drain(..deduped.len() - 8);
+    }
+    deduped
+}
+
+fn clean_git_error_output(stderr: &str, args: &[&str]) -> String {
+    let cleaned = strip_git_progress_lines(stderr);
+    if cleaned.is_empty() {
+        format!("Git 备份命令失败: {}", args.join(" "))
+    } else {
+        cleaned.join("\n")
+    }
+}
+
+fn format_backup_error_for_display(error: &str) -> String {
+    let cleaned = strip_git_progress_lines(error).join("\n");
+    if cleaned.is_empty() {
+        return error.trim().to_string();
+    }
+    if cleaned.starts_with(ERROR_SUMMARY_LARGE_FILE) || cleaned.starts_with(ERROR_SUMMARY_TRANSPORT)
+    {
+        return cleaned;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.contains("gh001")
+        || lower.contains("large files detected")
+        || lower.contains("exceeds github's file size limit")
+    {
+        return format!("{ERROR_SUMMARY_LARGE_FILE}\n{cleaned}");
+    }
+    if is_transient_transport_error(&cleaned) {
+        return format!("{ERROR_SUMMARY_TRANSPORT}\n{cleaned}");
+    }
+    cleaned
+}
+
 fn git_with_progress(
     repo_path: &Path,
     args: &[&str],
@@ -450,12 +540,7 @@ fn git_with_progress(
     if status.success() {
         return Ok(String::from_utf8_lossy(&stdout).trim().to_string());
     }
-    let message = stderr.trim();
-    Err(if message.is_empty() {
-        format!("Git 备份命令失败: {}", args.join(" "))
-    } else {
-        message.to_string()
-    })
+    Err(clean_git_error_output(&stderr, args))
 }
 
 fn terminate_git_process_tree(child: &mut Child) {
@@ -629,7 +714,7 @@ fn archive_local_repository(repo_path: &Path) -> Result<(), String> {
 }
 
 fn commit_snapshot(repo_path: &Path) -> Result<bool, String> {
-    commit_snapshot_with_message(repo_path, "SkillDock backup", false)
+    commit_snapshot_with_message(repo_path, BACKUP_COMMIT_MESSAGE, false)
 }
 
 fn commit_snapshot_with_message(
@@ -666,6 +751,28 @@ fn reconcile_remote(repo_path: &Path, token: &str) -> Result<(), String> {
     reconcile_remote_with_progress(repo_path, token, None, "", 0, 0)
 }
 
+fn run_fetch_command(
+    repo_path: &Path,
+    token: &str,
+    fetch_args: &[&str],
+    progress: Option<&OperationProgressCallback<'_>>,
+    stage: &str,
+    start: u8,
+    end: u8,
+) -> Result<String, String> {
+    if let Some(report) = progress {
+        git_with_progress(repo_path, fetch_args, Some(token), &|line| {
+            if line.contains("Receiving objects") {
+                if let Some(percent) = parse_git_progress_percent(line) {
+                    report(stage, map_progress_percent(percent, start, end));
+                }
+            }
+        })
+    } else {
+        git(repo_path, fetch_args, Some(token))
+    }
+}
+
 fn reconcile_remote_with_progress(
     repo_path: &Path,
     token: &str,
@@ -675,17 +782,31 @@ fn reconcile_remote_with_progress(
     end: u8,
 ) -> Result<(), String> {
     let fetch_args = ["fetch", "--progress", "--prune", "--tags", "origin", "main"];
-    let fetch_result = if let Some(report) = progress {
-        git_with_progress(repo_path, &fetch_args, Some(token), &|line| {
-            if line.contains("Receiving objects") {
-                if let Some(percent) = parse_git_progress_percent(line) {
-                    report(stage, map_progress_percent(percent, start, end));
-                }
-            }
-        })
-    } else {
-        git(repo_path, &fetch_args, Some(token))
-    };
+    let mut fetch_result =
+        run_fetch_command(repo_path, token, &fetch_args, progress, stage, start, end);
+    if let Err(error) = &fetch_result {
+        if is_transient_transport_error(error) {
+            let fallback_args = [
+                "-c",
+                "http.version=HTTP/1.1",
+                "fetch",
+                "--progress",
+                "--prune",
+                "--tags",
+                "origin",
+                "main",
+            ];
+            fetch_result = run_fetch_command(
+                repo_path,
+                token,
+                &fallback_args,
+                progress,
+                stage,
+                start,
+                end,
+            );
+        }
+    }
     if let Err(error) = fetch_result {
         if error.contains("couldn't find remote ref")
             || error.contains("does not appear to be a git repository")
@@ -724,6 +845,138 @@ fn retryable_push_error(error: &str) -> bool {
         || normalized.contains("rejected")
 }
 
+fn is_transient_transport_error(error: &str) -> bool {
+    let normalized = error.to_ascii_lowercase();
+    if [
+        "http 401",
+        "http 403",
+        "http 404",
+        "gh001",
+        "large files detected",
+    ]
+    .iter()
+    .any(|pattern| normalized.contains(pattern))
+    {
+        return false;
+    }
+    [
+        "rpc failed",
+        "http 408",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "curl 22",
+        "curl 52",
+        "curl 55",
+        "curl 56",
+        "curl 92",
+        "http/2",
+        "unexpected disconnect",
+        "the remote end hung up unexpectedly",
+        "connection reset",
+        "timed out",
+        "early eof",
+        "send-pack:",
+    ]
+    .iter()
+    .any(|pattern| normalized.contains(pattern))
+}
+
+fn git_push_args_for_transport_attempt(transport_attempt: usize) -> Vec<&'static str> {
+    match transport_attempt {
+        0 => vec!["push", "--progress", "origin", "HEAD:main"],
+        1 => vec![
+            "-c",
+            "http.version=HTTP/1.1",
+            "-c",
+            "http.postBuffer=1048576",
+            "push",
+            "--progress",
+            "origin",
+            "HEAD:main",
+        ],
+        _ => vec![
+            "-c",
+            "http.version=HTTP/1.1",
+            "-c",
+            "http.postBuffer=52428800",
+            "push",
+            "--progress",
+            "origin",
+            "HEAD:main",
+        ],
+    }
+}
+
+fn rollback_local_commit(repo_path: &Path, commit_before: Option<&str>) {
+    if let Some(commit) = commit_before {
+        let _ = git(repo_path, &["reset", "--hard", commit], None);
+    } else {
+        let _ = git(repo_path, &["update-ref", "-d", "refs/heads/main"], None);
+        let _ = git(repo_path, &["read-tree", "--empty"], None);
+    }
+}
+
+fn reset_unpushed_failed_backup_commits(repo_path: &Path) -> Result<(), String> {
+    if pending_conflict_count_in(repo_path) > 0 {
+        return Ok(());
+    }
+    if !git_success(repo_path, &["rev-parse", "--verify", "HEAD"]) {
+        return Ok(());
+    }
+    if remote_branch_exists(repo_path) {
+        let head = git(repo_path, &["rev-parse", "HEAD"], None)?;
+        let remote = git(repo_path, &["rev-parse", "origin/main"], None)?;
+        if head == remote
+            || !git_success(
+                repo_path,
+                &["merge-base", "--is-ancestor", "origin/main", "HEAD"],
+            )
+        {
+            return Ok(());
+        }
+        let log = git(
+            repo_path,
+            &["log", "--format=%P%x09%s", "origin/main..HEAD"],
+            None,
+        )?;
+        let entries = log
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>();
+        let only_failed_backup_commits = !entries.is_empty()
+            && entries.iter().all(|entry| {
+                let Some((parents, subject)) = entry.split_once('\t') else {
+                    return false;
+                };
+                !parents.is_empty() && !parents.contains(' ') && subject == BACKUP_COMMIT_MESSAGE
+            });
+        if only_failed_backup_commits {
+            git(repo_path, &["reset", "--hard", "origin/main"], None)?;
+        }
+    } else {
+        let log = git(repo_path, &["log", "--format=%P%x09%s", "HEAD"], None)?;
+        let entries = log
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>();
+        let only_failed_backup_commits = !entries.is_empty()
+            && entries.iter().all(|entry| {
+                let Some((parents, subject)) = entry.split_once('\t') else {
+                    return false;
+                };
+                !parents.contains(' ') && subject == BACKUP_COMMIT_MESSAGE
+            });
+        if only_failed_backup_commits {
+            git(repo_path, &["update-ref", "-d", "refs/heads/main"], None)?;
+            git(repo_path, &["read-tree", "--empty"], None)?;
+        }
+    }
+    Ok(())
+}
+
 fn push_branch_with_retry(repo_path: &Path, token: &str) -> Result<(), String> {
     push_branch_with_retry_progress(repo_path, token, None, "", 0, 0)
 }
@@ -736,9 +989,10 @@ fn push_branch_with_retry_progress(
     start: u8,
     end: u8,
 ) -> Result<(), String> {
-    let mut last_error = String::new();
-    for attempt in 0..3 {
-        let push_args = ["push", "--progress", "origin", "HEAD:main"];
+    let mut rebase_attempts = 0usize;
+    let mut transport_attempt = 0usize;
+    loop {
+        let push_args = git_push_args_for_transport_attempt(transport_attempt);
         let push_result = if let Some(report) = progress {
             git_with_progress(repo_path, &push_args, Some(token), &|line| {
                 if line.contains("Writing objects") {
@@ -752,14 +1006,18 @@ fn push_branch_with_retry_progress(
         };
         match push_result {
             Ok(_) => return Ok(()),
-            Err(error) if attempt < 2 && retryable_push_error(&error) => {
-                last_error = error;
+            Err(error) if rebase_attempts < 2 && retryable_push_error(&error) => {
+                rebase_attempts += 1;
                 reconcile_remote_with_progress(repo_path, token, progress, stage, start, end)?;
+            }
+            Err(error) if transport_attempt < 2 && is_transient_transport_error(&error) => {
+                transport_attempt += 1;
+                #[cfg(not(test))]
+                thread::sleep(Duration::from_millis(800));
             }
             Err(error) => return Err(error),
         }
     }
-    Err(last_error)
 }
 
 fn apply_and_refresh_library(
@@ -790,6 +1048,7 @@ fn upload_current_snapshot_with_progress(
         report("preparing", 3);
     }
     reconcile_remote_with_progress(repo_path, token, progress, "preparing", 3, 10)?;
+    reset_unpushed_failed_backup_commits(repo_path)?;
     if !current_workspace_has_backup_data()? && remote_snapshot_has_data(repo_path)? {
         return Err("本机暂无可备份数据，未覆盖云端备份".to_string());
     }
@@ -805,11 +1064,19 @@ fn upload_current_snapshot_with_progress(
     if let Some(progress) = progress {
         progress("committing", 60);
     }
-    let _ = commit_snapshot(repo_path)?;
+    let commit_before = git(repo_path, &["rev-parse", "HEAD"], None).ok();
+    let created_commit = commit_snapshot(repo_path)?;
     if let Some(progress) = progress {
         progress("uploading", 70);
     }
-    push_branch_with_retry_progress(repo_path, token, progress, "uploading", 70, 99)?;
+    if let Err(error) =
+        push_branch_with_retry_progress(repo_path, token, progress, "uploading", 70, 99)
+    {
+        if created_commit {
+            rollback_local_commit(repo_path, commit_before.as_deref());
+        }
+        return Err(error);
+    }
     clear_cloud_backup_node_cache();
     Ok(operation_report_from_snapshot(report))
 }
@@ -1384,6 +1651,7 @@ fn restore_cloud_node_blocking(
         12,
         35,
     )?;
+    reset_unpushed_failed_backup_commits(&repo_path)?;
     let effective_commit_id = match commit_id {
         Some(commit_id) => commit_id,
         None => latest_restore_commit(&repo_path)?,
@@ -1412,17 +1680,23 @@ fn restore_cloud_node_blocking(
     )?;
 
     progress("finalizing", 94);
+    let commit_before = git(&repo_path, &["rev-parse", "HEAD"], None).ok();
     write_current_library_snapshot(&repo_path)?;
     let message = format!("SkillDock restore {}", &effective_commit_id[..8]);
-    commit_snapshot_with_message(&repo_path, &message, true)?;
-    push_branch_with_retry_progress(
+    let created_commit = commit_snapshot_with_message(&repo_path, &message, true)?;
+    if let Err(error) = push_branch_with_retry_progress(
         &repo_path,
         &credential.token,
         Some(&progress),
         "finalizing",
         95,
         99,
-    )?;
+    ) {
+        if created_commit {
+            rollback_local_commit(&repo_path, commit_before.as_deref());
+        }
+        return Err(error);
+    }
     clear_cloud_backup_node_cache();
     settings.last_sync_at = Utc::now().to_rfc3339();
     settings.last_operation = LAST_OPERATION_RESTORE.to_string();
@@ -1487,7 +1761,7 @@ fn run_backup_operation_locked(app_handle: &tauri::AppHandle) -> Result<BackupSy
 
 fn record_sync_error(error: &str) {
     let mut settings = load_github_backup_settings();
-    settings.last_error = error.to_string();
+    settings.last_error = format_backup_error_for_display(error);
     let _ = save_github_backup_settings(settings);
 }
 
@@ -1765,15 +2039,17 @@ pub async fn resolve_backup_conflict(
 #[cfg(test)]
 mod tests {
     use super::{
-        advance_operation_progress, cloud_backup_node_from_payloads, cloud_node_has_data,
-        commit_snapshot, commit_snapshot_with_message, deleted_cloud_backup_node_ids,
-        ensure_local_repository, git, git_command, initialize_local_repository_with,
-        is_backup_control_commit, latest_nonempty_cloud_commit, latest_restore_commit,
-        map_item_progress, map_progress_percent, parse_cloud_node,
+        advance_operation_progress, clean_git_error_output, cloud_backup_node_from_payloads,
+        cloud_node_has_data, commit_snapshot, commit_snapshot_with_message,
+        deleted_cloud_backup_node_ids, ensure_local_repository, format_backup_error_for_display,
+        git, git_command, git_push_args_for_transport_attempt, initialize_local_repository_with,
+        is_backup_control_commit, is_transient_transport_error, latest_nonempty_cloud_commit,
+        latest_restore_commit, map_item_progress, map_progress_percent, parse_cloud_node,
         parse_deleted_cloud_backup_nodes, parse_git_progress_percent, push_branch_with_retry,
         reconcile_backup_settings_for_account, reconcile_remote, remote_snapshot_has_data,
-        status_from_settings, upload_current_snapshot, validate_cloud_commit,
-        BackupOperationProgress, DELETED_NODES_PATH, LAST_OPERATION_BACKUP,
+        reset_unpushed_failed_backup_commits, status_from_settings, upload_current_snapshot,
+        validate_cloud_commit, BackupOperationProgress, BACKUP_COMMIT_MESSAGE, DELETED_NODES_PATH,
+        ERROR_SUMMARY_TRANSPORT, LAST_OPERATION_BACKUP,
     };
     use crate::backup_snapshot::{BackupLibrary, BackupSkillMetadata, BackupSnapshotManifest};
     use crate::github_api::GithubRepositoryCommit;
@@ -2523,5 +2799,228 @@ mod tests {
             assert_eq!(error, "本机暂无可备份数据，未覆盖云端备份");
         });
         let _ = fs::remove_dir_all(temp_home);
+    }
+
+    #[test]
+    fn cleans_git_progress_noise_and_formats_network_backup_errors() {
+        let noisy_stderr = concat!(
+            "Enumerating objects: 1582, done.\r",
+            "Counting objects:   0% (1/1582)\r",
+            "Counting objects: 100% (1582/1582), done.\n",
+            "Delta compression using up to 12 threads\n",
+            "Compressing objects: 100% (870/870), done.\n",
+            "Writing objects: 100% (1071/1071), 71.54 MiB | 324.17 MiB/s, done.\n",
+            "Total 1071 (delta 407), reused 760 (delta 120), pack-reused 0 (from 0)\n",
+            "error: RPC failed; HTTP 408 curl 22 The requested URL returned error: 408\n",
+            "send-pack: unexpected disconnect while reading sideband packet\n",
+            "fatal: the remote end hung up unexpectedly\n",
+            "Everything up-to-date\n"
+        );
+
+        let cleaned = clean_git_error_output(noisy_stderr, &["push", "origin", "HEAD:main"]);
+        assert!(!cleaned.contains("Counting objects:"));
+        assert!(!cleaned.contains("Writing objects:"));
+        assert!(!cleaned.contains("Everything up-to-date"));
+        assert!(cleaned.contains("error: RPC failed; HTTP 408"));
+        assert!(cleaned.contains("fatal: the remote end hung up unexpectedly"));
+
+        let formatted = format_backup_error_for_display(noisy_stderr);
+        assert!(formatted.starts_with(ERROR_SUMMARY_TRANSPORT));
+        assert!(!formatted.contains("Counting objects:"));
+        assert!(formatted.contains("error: RPC failed; HTTP 408"));
+        assert!(formatted.contains("fatal: the remote end hung up unexpectedly"));
+
+        let status = status_from_settings(GithubBackupSettings {
+            enabled: true,
+            last_error: noisy_stderr.to_string(),
+            ..Default::default()
+        });
+        assert_eq!(status.last_error, formatted);
+        assert!(!status.last_error.contains("Counting objects:"));
+    }
+
+    #[test]
+    fn classifies_transient_transport_errors_and_builds_http11_fallback_args() {
+        assert!(is_transient_transport_error(
+            "error: RPC failed; HTTP 408 curl 22"
+        ));
+        assert!(is_transient_transport_error(
+            "send-pack: unexpected disconnect while reading sideband packet"
+        ));
+        assert!(is_transient_transport_error(
+            "error: RPC failed; curl 92 HTTP/2 stream 0 was not closed cleanly"
+        ));
+        assert!(!is_transient_transport_error(
+            "fatal: unable to access: The requested URL returned error: HTTP 401"
+        ));
+        assert!(!is_transient_transport_error(
+            "error: RPC failed; HTTP 403 curl 22"
+        ));
+        assert!(!is_transient_transport_error(
+            "! [rejected] HEAD -> main (non-fast-forward)"
+        ));
+        assert!(!is_transient_transport_error(
+            "remote: error: GH001: Large files detected."
+        ));
+
+        assert_eq!(
+            git_push_args_for_transport_attempt(0),
+            vec!["push", "--progress", "origin", "HEAD:main"]
+        );
+        assert_eq!(
+            git_push_args_for_transport_attempt(1),
+            vec![
+                "-c",
+                "http.version=HTTP/1.1",
+                "-c",
+                "http.postBuffer=1048576",
+                "push",
+                "--progress",
+                "origin",
+                "HEAD:main",
+            ]
+        );
+        assert_eq!(
+            git_push_args_for_transport_attempt(2),
+            vec![
+                "-c",
+                "http.version=HTTP/1.1",
+                "-c",
+                "http.postBuffer=52428800",
+                "push",
+                "--progress",
+                "origin",
+                "HEAD:main",
+            ]
+        );
+    }
+
+    #[test]
+    fn upload_drops_stale_unpushed_failed_backup_commits_and_rolls_back_on_push_failure() {
+        let temp_home = std::env::temp_dir().join(format!(
+            "skilldock-reset-poison-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&temp_home).expect("create temp home");
+        with_test_home(&temp_home, || {
+            let remote = temp_home.join("remote.git");
+            let seed = temp_home.join("seed");
+            let local = temp_home.join(".skilldock/backup/repo");
+            let skill_dir = temp_home.join(".skilldock/skills/demo");
+            fs::create_dir_all(&skill_dir).expect("create demo skill");
+            fs::write(skill_dir.join("SKILL.md"), "# Demo").expect("write demo skill");
+
+            initialize_bare_repository(&remote);
+            let remote_url = remote.to_string_lossy().to_string();
+            ensure_local_repository(&seed, &remote_url).expect("initialize seed");
+            write_library(&seed, &[metadata("skill-a", "Skill A")]);
+            write_snapshot_manifest(&seed, 1, 0, 0);
+            commit_snapshot(&seed).expect("commit seed");
+            push_branch_with_retry(&seed, "").expect("push seed");
+            let seed_commit = git(&seed, &["rev-parse", "HEAD"], None).expect("read seed commit");
+
+            ensure_local_repository(&local, &remote_url).expect("initialize local backup");
+            reconcile_remote(&local, "").expect("fetch seed history");
+
+            // Simulate a prior failed push that left an unpushed backup commit with a poison file.
+            fs::write(local.join("poison.bin"), vec![0xABu8; 4096]).expect("write poison file");
+            git(&local, &["add", "--all"], None).expect("stage poison file");
+            git(&local, &["commit", "-m", BACKUP_COMMIT_MESSAGE], None)
+                .expect("commit poison snapshot");
+            assert_ne!(
+                git(&local, &["rev-parse", "HEAD"], None).expect("read poisoned head"),
+                seed_commit
+            );
+
+            upload_current_snapshot(&local, "").expect("upload clean snapshot");
+            let pushed_commit =
+                git(&local, &["rev-parse", "HEAD"], None).expect("read pushed head");
+            assert_eq!(
+                git(
+                    &remote,
+                    &[
+                        "rev-list",
+                        "--count",
+                        &format!("{seed_commit}..refs/heads/main")
+                    ],
+                    None
+                )
+                .expect("count new remote commits"),
+                "1"
+            );
+            let remote_objects = git(&remote, &["rev-list", "--objects", "refs/heads/main"], None)
+                .expect("list remote objects");
+            assert!(!remote_objects.contains("poison.bin"));
+
+            // Simulate a push failure and verify the newly created commit is rolled back.
+            fs::write(skill_dir.join("SKILL.md"), "# Demo v2").expect("modify demo skill");
+            let broken_remote = temp_home.join("missing-remote.git");
+            git(
+                &local,
+                &[
+                    "remote",
+                    "set-url",
+                    "origin",
+                    broken_remote.to_string_lossy().as_ref(),
+                ],
+                None,
+            )
+            .expect("point origin to missing remote");
+            assert!(upload_current_snapshot(&local, "").is_err());
+            assert_eq!(
+                git(&local, &["rev-parse", "HEAD"], None).expect("read rolled back head"),
+                pushed_commit
+            );
+        });
+        let _ = fs::remove_dir_all(temp_home);
+    }
+
+    #[test]
+    fn reset_unpushed_failed_backup_commits_preserves_conflicts_and_non_backup_commits() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "skilldock-reset-guard-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let remote = temp_root.join("remote.git");
+        let local = temp_root.join("local");
+        fs::create_dir_all(&temp_root).expect("create temp root");
+        initialize_bare_repository(&remote);
+        let remote_url = remote.to_string_lossy().to_string();
+
+        ensure_local_repository(&local, &remote_url).expect("initialize local");
+        fs::write(local.join("base.txt"), "base").expect("write base");
+        commit_snapshot(&local).expect("commit base");
+        push_branch_with_retry(&local, "").expect("push base");
+        reconcile_remote(&local, "").expect("fetch origin/main");
+
+        // Non-backup commit must be preserved.
+        fs::write(local.join("custom.txt"), "keep").expect("write custom");
+        commit_snapshot_with_message(&local, "Custom user commit", false).expect("commit custom");
+        let custom_head = git(&local, &["rev-parse", "HEAD"], None).expect("read custom head");
+        reset_unpushed_failed_backup_commits(&local).expect("run reset guard");
+        assert_eq!(
+            git(&local, &["rev-parse", "HEAD"], None).expect("read head after guard"),
+            custom_head
+        );
+
+        // Reset back to base, add a failed backup commit + conflict file; must be preserved.
+        git(&local, &["reset", "--hard", "origin/main"], None).expect("reset to base");
+        fs::create_dir_all(local.join(".skilldock")).expect("create .skilldock");
+        fs::write(
+            local.join(".skilldock/conflicts.json"),
+            r#"{"conflicts":[{"conflictId":"c1"}]}"#,
+        )
+        .expect("write conflict file");
+        commit_snapshot_with_message(&local, BACKUP_COMMIT_MESSAGE, false)
+            .expect("commit backup with conflict");
+        let conflict_head = git(&local, &["rev-parse", "HEAD"], None).expect("read conflict head");
+        reset_unpushed_failed_backup_commits(&local).expect("run reset guard with conflicts");
+        assert_eq!(
+            git(&local, &["rev-parse", "HEAD"], None).expect("read head with conflict"),
+            conflict_head
+        );
+        let _ = fs::remove_dir_all(temp_root);
     }
 }
