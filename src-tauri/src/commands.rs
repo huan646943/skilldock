@@ -3938,6 +3938,20 @@ fn enabled_skills_for_tool(
         .collect()
 }
 
+fn backup_reconcilable_skills_for_tool(
+    installed_skills: &[SkillSummary],
+    tool_name: &str,
+    managed_root: &Path,
+) -> Vec<SkillSummary> {
+    enabled_skills_for_tool(installed_skills, tool_name)
+        .into_iter()
+        .filter(|skill| {
+            skill.instance.management_owner != "agent-skills-cli"
+                && Path::new(&skill.local_path).starts_with(managed_root)
+        })
+        .collect()
+}
+
 /// Resolved info for opening a directory with an editor.
 /// Dynamically detected from the installed .app bundle on the user's system.
 struct EditorOpenInfo {
@@ -6517,6 +6531,7 @@ pub(crate) fn refresh_backup_library(
 ) -> Result<(), String> {
     use tauri::Emitter;
 
+    let managed_root = workspace::managed_skill_library_root()?;
     let tool_configs = build_tool_configs();
     for tool in tool_configs
         .iter()
@@ -6526,7 +6541,8 @@ pub(crate) fn refresh_backup_library(
             continue;
         }
         let tool_name = canonical_tool_display_name(&tool.name);
-        let enabled_skills = enabled_skills_for_tool(installed_skills, &tool_name);
+        let enabled_skills =
+            backup_reconcilable_skills_for_tool(installed_skills, &tool_name, &managed_root);
         remove_reserved_workspace_entries(&tool.skills_path)?;
         reconcile_tool_skill_symlinks(&tool.skills_path, &enabled_skills)?;
     }
@@ -13100,5 +13116,81 @@ mod tests {
 
         assert!(entries.iter().any(|tool| tool.name == "Cursor"));
         assert!(!entries.iter().any(|tool| tool.name == "VS Code"));
+    }
+
+    #[test]
+    fn backup_reconcilable_skills_for_tool_excludes_external_agent_skills() {
+        let managed_root = PathBuf::from("/Users/demo/.skilldock/skills");
+        let managed = SkillSummary {
+            name: "managed".into(),
+            source_label: "Local".into(),
+            source_type: "local".into(),
+            source_url: String::new(),
+            description: String::new(),
+            local_path: managed_root.join("managed").to_string_lossy().into_owned(),
+            branch: "local".into(),
+            collab_status: "clean".into(),
+            status_text: String::new(),
+            remote_updated_at: String::new(),
+            local_updated_at: String::new(),
+            last_synced_at: String::new(),
+            last_checked_at: String::new(),
+            synced_tool_count: 1,
+            last_editor: String::new(),
+            commit_label: String::new(),
+            git_linked: false,
+            local_change_count: 0,
+            lifecycle_source: "direct".into(),
+            owner_plugin_id: String::new(),
+            owner_plugin_name: String::new(),
+            instance: crate::models::SkillInstanceMetadata {
+                management_owner: "skilldock".into(),
+                ..Default::default()
+            },
+            tools: vec![ToolSyncStatus {
+                name: "Claude Code".into(),
+                status_label: "已启用".into(),
+            }],
+        };
+        let external = SkillSummary {
+            name: "runner".into(),
+            source_label: "外部 Skill".into(),
+            source_type: "local".into(),
+            source_url: String::new(),
+            description: String::new(),
+            local_path: "/Users/demo/.agents/skills/runner".into(),
+            branch: "local".into(),
+            collab_status: "clean".into(),
+            status_text: String::new(),
+            remote_updated_at: String::new(),
+            local_updated_at: String::new(),
+            last_synced_at: String::new(),
+            last_checked_at: String::new(),
+            synced_tool_count: 1,
+            last_editor: String::new(),
+            commit_label: String::new(),
+            git_linked: false,
+            local_change_count: 0,
+            lifecycle_source: String::new(),
+            owner_plugin_id: String::new(),
+            owner_plugin_name: String::new(),
+            instance: crate::models::SkillInstanceMetadata {
+                management_owner: "agent-skills-cli".into(),
+                ..Default::default()
+            },
+            tools: vec![ToolSyncStatus {
+                name: "Claude Code".into(),
+                status_label: "需要重同步".into(),
+            }],
+        };
+
+        let reconcilable = super::backup_reconcilable_skills_for_tool(
+            &[managed, external],
+            "Claude Code",
+            &managed_root,
+        );
+
+        assert_eq!(reconcilable.len(), 1);
+        assert_eq!(reconcilable[0].name, "managed");
     }
 }

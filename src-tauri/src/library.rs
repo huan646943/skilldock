@@ -2796,7 +2796,14 @@ pub fn reconcile_tool_skill_symlinks(
     }
     migrate_legacy_skill_symlinks(tool_skills_path)?;
 
-    let expected_skill_names = enabled_skills
+    let managed_enabled_skills = enabled_skills
+        .iter()
+        .filter(|skill| {
+            skill.instance.management_owner != "agent-skills-cli"
+                && is_managed_workspace_path(Path::new(&skill.local_path))
+        })
+        .collect::<Vec<_>>();
+    let expected_skill_names = managed_enabled_skills
         .iter()
         .map(|skill| skill.name.as_str())
         .collect::<std::collections::HashSet<_>>();
@@ -2820,7 +2827,7 @@ pub fn reconcile_tool_skill_symlinks(
         }
     }
 
-    for skill in enabled_skills {
+    for skill in managed_enabled_skills {
         create_skill_symlink(&skill.local_path, &skill.name, tool_skills_path)?;
     }
 
@@ -4071,6 +4078,120 @@ url.git@git.example.com:example-org/.insteadof https://git.example.com/example-o
                 std::env::remove_var("HOME");
             }
         }
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn reconcile_tool_skill_symlinks_skips_external_skills_with_real_tool_directories() {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let temp_dir = temp_test_dir("reconcile-skips-external");
+        let home_dir = temp_dir.join("home");
+        let tool_skills_dir = temp_dir.join("tool-skills");
+        let managed_skill_dir = home_dir.join(".skilldock/skills/managed-skill");
+        let external_source_dir = home_dir.join(".agents/skills/runner");
+        let external_tool_dir = tool_skills_dir.join("runner");
+        fs::create_dir_all(&managed_skill_dir).expect("create managed skill dir");
+        fs::create_dir_all(&external_source_dir).expect("create external source dir");
+        fs::create_dir_all(&external_tool_dir).expect("create real external tool dir");
+        fs::write(managed_skill_dir.join("SKILL.md"), "# managed").expect("write managed SKILL");
+        fs::write(external_source_dir.join("SKILL.md"), "# runner").expect("write runner SKILL");
+        fs::write(external_tool_dir.join("SKILL.md"), "# runner").expect("write tool runner SKILL");
+        fs::write(external_tool_dir.join(".runner-managed"), "runner")
+            .expect("write runner marker");
+
+        let original_home = std::env::var_os("HOME");
+        // SAFETY: test restores HOME after the temporary override.
+        unsafe {
+            std::env::set_var("HOME", &home_dir);
+        }
+
+        let managed_skill = SkillSummary {
+            name: "managed-skill".into(),
+            source_label: "Local".into(),
+            source_type: "local".into(),
+            source_url: String::new(),
+            description: String::new(),
+            local_path: managed_skill_dir.to_string_lossy().to_string(),
+            branch: "local".into(),
+            collab_status: "clean".into(),
+            status_text: String::new(),
+            remote_updated_at: String::new(),
+            local_updated_at: String::new(),
+            last_synced_at: String::new(),
+            last_checked_at: String::new(),
+            synced_tool_count: 1,
+            last_editor: String::new(),
+            commit_label: String::new(),
+            git_linked: false,
+            local_change_count: 0,
+            lifecycle_source: "direct".into(),
+            owner_plugin_id: String::new(),
+            owner_plugin_name: String::new(),
+            instance: crate::models::SkillInstanceMetadata {
+                management_owner: "skilldock".into(),
+                ..Default::default()
+            },
+            tools: Vec::new(),
+        };
+        let external_skill = SkillSummary {
+            name: "runner".into(),
+            source_label: "外部 Skill".into(),
+            source_type: "local".into(),
+            source_url: String::new(),
+            description: String::new(),
+            local_path: external_source_dir.to_string_lossy().to_string(),
+            branch: "local".into(),
+            collab_status: "clean".into(),
+            status_text: String::new(),
+            remote_updated_at: String::new(),
+            local_updated_at: String::new(),
+            last_synced_at: String::new(),
+            last_checked_at: String::new(),
+            synced_tool_count: 1,
+            last_editor: String::new(),
+            commit_label: String::new(),
+            git_linked: false,
+            local_change_count: 0,
+            lifecycle_source: String::new(),
+            owner_plugin_id: String::new(),
+            owner_plugin_name: String::new(),
+            instance: crate::models::SkillInstanceMetadata {
+                management_owner: "agent-skills-cli".into(),
+                ..Default::default()
+            },
+            tools: Vec::new(),
+        };
+
+        let result = reconcile_tool_skill_symlinks(
+            tool_skills_dir.to_string_lossy().as_ref(),
+            &[managed_skill, external_skill],
+        );
+
+        if let Some(home) = original_home {
+            // SAFETY: restore HOME after the test mutation above.
+            unsafe {
+                std::env::set_var("HOME", home);
+            }
+        } else {
+            // SAFETY: restore HOME after the test mutation above.
+            unsafe {
+                std::env::remove_var("HOME");
+            }
+        }
+
+        result.expect("reconcile should skip external real directory");
+        assert!(tool_skills_dir.join("managed-skill").exists());
+        assert!(super::is_skill_link_entry(
+            &tool_skills_dir.join("managed-skill")
+        ));
+        assert!(!super::is_skill_link_entry(&external_tool_dir));
+        assert_eq!(
+            fs::read_to_string(external_tool_dir.join(".runner-managed"))
+                .expect("read runner marker"),
+            "runner"
+        );
         let _ = fs::remove_dir_all(temp_dir);
     }
 
